@@ -2,10 +2,16 @@
 import csv
 import io
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+from backend.dataset_storage import store_dataframe
+from backend.dataset_retrieval import get_user_datasets
+from backend.dataset_preview import preview_dataset
+from backend.dataset_deletion import delete_dataset
 
 
 # =========================================================
@@ -23,32 +29,53 @@ MAX_ROWS = 100_000
 
 SUPPORTED_EXTENSIONS = [".csv", ".xlsx"]
 
-
-# =========================================================
-# 2. SESSION STATE
-# =========================================================
-
-if "dataset_df" not in st.session_state:
-    st.session_state["dataset_df"] = None
-
-if "dataset_name" not in st.session_state:
-    st.session_state["dataset_name"] = None
+# DEVELOPMENT ONLY:
+# Replace this with the authenticated user's ID later.
+CURRENT_USER_ID = 1
 
 
 # =========================================================
-# 3. HELPER FUNCTIONS
+# 2. HELPER FUNCTIONS
 # =========================================================
+
+def format_file_size(size_bytes):
+    """Convert file size into a readable format."""
+
+    if size_bytes is None:
+        return "Unknown"
+
+    size_bytes = int(size_bytes)
+
+    if size_bytes < 1024:
+        return f"{size_bytes} Bytes"
+
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.2f} KB"
+
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def format_upload_date(upload_date):
+    """Format database upload timestamps safely."""
+
+    if upload_date is None:
+        return "Unknown"
+
+    try:
+        upload_date = pd.to_datetime(upload_date)
+
+        return upload_date.strftime("%d %B %Y, %I:%M %p")
+
+    except (ValueError, TypeError):
+        return str(upload_date)
+
 
 def get_csv_headers(uploaded_file):
-    """
-    Read the original CSV headers before Pandas processes them.
-    This helps detect duplicate column names.
-    """
+    """Read original CSV headers before Pandas processes them."""
 
     for encoding in ["utf-8-sig", "cp1252"]:
 
         uploaded_file.seek(0)
-
         text_stream = None
 
         try:
@@ -79,9 +106,7 @@ def get_csv_headers(uploaded_file):
 
 
 def get_excel_headers(uploaded_file):
-    """
-    Read the original Excel headers before Pandas processes them.
-    """
+    """Read original Excel headers."""
 
     uploaded_file.seek(0)
 
@@ -101,16 +126,13 @@ def get_excel_headers(uploaded_file):
 
 
 def validate_headers(headers):
-    """
-    Validate missing and duplicate column names.
-    """
+    """Validate missing and duplicate column names."""
 
     if headers is None or len(headers) == 0:
         raise ValueError(
             "The dataset does not contain column names."
         )
 
-    # Check for blank or missing column names
     for header in headers:
 
         if header is None or str(header).strip() == "":
@@ -119,7 +141,6 @@ def validate_headers(headers):
                 "Please provide a name for every column."
             )
 
-    # Check for duplicate column names
     normalized_headers = [
         str(header).strip()
         for header in headers
@@ -140,17 +161,13 @@ def validate_headers(headers):
 
 
 def load_dataset(uploaded_file, file_extension):
-    """
-    Read CSV or Excel files after checking their original headers.
-    """
+    """Read CSV or Excel files after checking original headers."""
 
     uploaded_file.seek(0)
 
     if file_extension == ".csv":
 
-        # Read original headers before Pandas changes them
         headers = get_csv_headers(uploaded_file)
-
         validate_headers(headers)
 
         uploaded_file.seek(0)
@@ -173,9 +190,7 @@ def load_dataset(uploaded_file, file_extension):
 
     elif file_extension == ".xlsx":
 
-        # Read original Excel headers
         headers = get_excel_headers(uploaded_file)
-
         validate_headers(headers)
 
         uploaded_file.seek(0)
@@ -194,6 +209,7 @@ def load_dataset(uploaded_file, file_extension):
 
 
 def validate_dataset(df):
+    """Validate the loaded DataFrame."""
 
     if df.empty:
         raise ValueError(
@@ -218,12 +234,102 @@ def validate_dataset(df):
         )
 
 
+def load_user_datasets():
+    """Retrieve datasets belonging to the current development user."""
+
+    try:
+        return get_user_datasets(CURRENT_USER_ID)
+
+    except Exception as error:
+        st.error(
+            "Unable to retrieve datasets from MySQL. "
+            "Please check your database connection."
+        )
+
+        print(f"Dataset retrieval error: {error}")
+
+        return None
+
+
+def display_dataset_quality(df):
+    """Display dataset quality information."""
+
+    st.divider()
+    st.subheader("Column Information")
+
+    column_info = pd.DataFrame({
+        "Column Name": df.columns,
+        "Data Type": df.dtypes.astype(str).values,
+        "Non-Null Values": df.notna().sum().values,
+        "Missing Values": df.isna().sum().values,
+        "Unique Values": [
+            df[column].nunique()
+            for column in df.columns
+        ]
+    })
+
+    st.dataframe(
+        column_info,
+        use_container_width=True
+    )
+
+    st.divider()
+    st.subheader("Data Quality Analysis")
+
+    total_missing = int(df.isna().sum().sum())
+    duplicate_rows = int(df.duplicated().sum())
+
+    empty_columns = [
+        column
+        for column in df.columns
+        if df[column].isna().all()
+    ]
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric("Missing Values", total_missing)
+
+    with col2:
+        st.metric("Duplicate Rows", duplicate_rows)
+
+    with col3:
+        st.metric("Empty Columns", len(empty_columns))
+
+    if total_missing > 0:
+
+        st.warning(
+            "Missing values were detected in your dataset."
+        )
+
+        missing_info = df.isna().sum()
+        missing_info = missing_info[missing_info > 0]
+
+        st.dataframe(
+            missing_info.rename("Missing Values"),
+            use_container_width=True
+        )
+
+    else:
+        st.success("No missing values detected.")
+
+    if duplicate_rows > 0:
+        st.warning(f"{duplicate_rows} duplicate rows detected.")
+    else:
+        st.success("No duplicate rows detected.")
+
+    if empty_columns:
+        st.warning(
+            "Completely empty columns: "
+            + ", ".join(map(str, empty_columns))
+        )
+
+
 # =========================================================
-# 4. SIDEBAR NAVIGATION
+# 3. SIDEBAR NAVIGATION
 # =========================================================
 
 st.sidebar.title("📊 Chat With Your Data")
-
 st.sidebar.caption("AI Data Analyst")
 
 page = st.sidebar.radio(
@@ -245,7 +351,7 @@ st.sidebar.info(
 
 
 # =========================================================
-# 5. HOME PAGE
+# 4. HOME PAGE
 # =========================================================
 
 if page == "Home":
@@ -263,47 +369,45 @@ if page == "Home":
 
     st.divider()
 
-    col1, col2, col3 = st.columns(3)
+    datasets = load_user_datasets()
 
-    with col1:
-        st.metric(
-            "Uploaded Datasets",
-            1 if st.session_state["dataset_df"] is not None else 0
+    if datasets is not None:
+
+        total_datasets = len(datasets)
+
+        total_rows = sum(
+            int(dataset["total_rows"] or 0)
+            for dataset in datasets
         )
 
-    with col2:
-        if st.session_state["dataset_df"] is not None:
-            st.metric(
-                "Total Rows",
-                f"{len(st.session_state['dataset_df']):,}"
-            )
-        else:
-            st.metric("Total Rows", 0)
+        total_columns = sum(
+            int(dataset["total_columns"] or 0)
+            for dataset in datasets
+        )
 
-    with col3:
-        if st.session_state["dataset_df"] is not None:
-            st.metric(
-                "Total Columns",
-                len(st.session_state["dataset_df"].columns)
-            )
-        else:
-            st.metric("Total Columns", 0)
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            st.metric("Uploaded Datasets", total_datasets)
+
+        with col2:
+            st.metric("Total Rows", f"{total_rows:,}")
+
+        with col3:
+            st.metric("Total Columns", total_columns)
 
     st.divider()
 
     st.subheader("Getting Started")
 
     st.write("1. Upload a CSV or Excel dataset.")
-
     st.write("2. Preview and validate your dataset.")
-
-    st.write("3. Explore your data.")
-
+    st.write("3. Explore your stored datasets.")
     st.write("4. Ask questions using the AI Data Analyst.")
 
 
 # =========================================================
-# 6. UPLOAD DATASET PAGE
+# 5. UPLOAD DATASET PAGE
 # =========================================================
 
 elif page == "Upload Dataset":
@@ -326,91 +430,60 @@ elif page == "Upload Dataset":
         st.divider()
 
         file_name = uploaded_file.name
-
         file_extension = Path(file_name).suffix.lower()
 
         file_size_mb = uploaded_file.size / (1024 * 1024)
 
         st.write(f"**File name:** {file_name}")
-
-        st.write(f"**File size:** {file_size_mb:.2f} MB")
+        st.write(f"**File size:** {format_file_size(uploaded_file.size)}")
 
         try:
 
-            # ---------------------------------------------
             # FILE SIZE VALIDATION
-            # ---------------------------------------------
 
             if file_size_mb > MAX_FILE_SIZE_MB:
-
                 raise ValueError(
                     f"File size exceeds the maximum limit "
                     f"of {MAX_FILE_SIZE_MB} MB."
                 )
 
-            # ---------------------------------------------
             # FILE FORMAT VALIDATION
-            # ---------------------------------------------
 
             if file_extension not in SUPPORTED_EXTENSIONS:
-
                 raise ValueError(
                     "Unsupported file format. "
                     "Please upload a CSV or XLSX file."
                 )
 
-            # ---------------------------------------------
             # LOAD DATASET
-            # ---------------------------------------------
 
             df = load_dataset(
                 uploaded_file,
                 file_extension
             )
 
-            # ---------------------------------------------
             # DATASET VALIDATION
-            # ---------------------------------------------
 
             validate_dataset(df)
 
-            # ---------------------------------------------
-            # SAVE DATASET IN SESSION
-            # ---------------------------------------------
-
-            st.session_state["dataset_df"] = df
-
-            st.session_state["dataset_name"] = file_name
-
-            st.success("Dataset uploaded successfully!")
+            st.success("Dataset loaded and validated successfully!")
 
             st.divider()
 
-            # ---------------------------------------------
             # DATASET SUMMARY
-            # ---------------------------------------------
 
             st.subheader("Dataset Overview")
 
             col1, col2, col3, col4 = st.columns(4)
 
             with col1:
-                st.metric(
-                    "Total Rows",
-                    f"{len(df):,}"
-                )
+                st.metric("Total Rows", f"{len(df):,}")
 
             with col2:
-                st.metric(
-                    "Total Columns",
-                    len(df.columns)
-                )
+                st.metric("Total Columns", len(df.columns))
 
             with col3:
-                st.metric(
-                    "File Size",
-                    f"{file_size_mb:.2f} MB"
-                )
+                st.metric("File Size", format_file_size(uploaded_file.size))
 
             with col4:
                 st.metric(
@@ -418,20 +491,16 @@ elif page == "Upload Dataset":
                     int(df.duplicated().sum())
                 )
 
-            # ---------------------------------------------
             # DATASET PREVIEW
-            # ---------------------------------------------
 
             st.divider()
-
             st.subheader("Dataset Preview")
 
             preview_rows = st.slider(
                 "Select number of rows to preview",
                 min_value=1,
                 max_value=min(50, len(df)),
-                value=min(10, len(df)
-                )
+                value=min(10, len(df))
             )
 
             st.dataframe(
@@ -439,123 +508,67 @@ elif page == "Upload Dataset":
                 use_container_width=True
             )
 
-            # ---------------------------------------------
-            # COLUMN INFORMATION
-            # ---------------------------------------------
+            # DATA QUALITY
+
+            display_dataset_quality(df)
 
             st.divider()
 
-            st.subheader("Column Information")
+            # SAVE DATASET TO MYSQL
 
-            column_info = pd.DataFrame({
-                "Column Name": df.columns,
-                "Data Type": df.dtypes.astype(str).values,
-                "Non-Null Values": df.notna().sum().values,
-                "Missing Values": df.isna().sum().values,
-                "Unique Values": [
-                    df[column].nunique()
-                    for column in df.columns
-                ]
-            })
+            st.subheader("Save Dataset")
 
-            st.dataframe(
-                column_info,
-                use_container_width=True
+            st.info(
+                "Your dataset is currently loaded for preview. "
+                "Click below to permanently store it in MySQL."
             )
 
-            # ---------------------------------------------
-            # DATA QUALITY ANALYSIS
-            # ---------------------------------------------
+            if st.button(
+                "Save Dataset to MySQL",
+                type="primary",
+                key="save_dataset_button"
+            ):
 
-            st.divider()
+                try:
 
-            st.subheader("Data Quality Analysis")
+                    result = store_dataframe(
+                        df=df,
+                        user_id=CURRENT_USER_ID,
+                        original_filename=file_name,
+                        file_size_bytes=uploaded_file.size
+                    )
 
-            total_missing = int(df.isna().sum().sum())
+                    st.success(
+                        "Dataset successfully saved in MySQL!"
+                    )
 
-            duplicate_rows = int(df.duplicated().sum())
+                    st.write(
+                        "**Dataset ID:**",
+                        result["dataset_id"]
+                    )
 
-            empty_columns = [
-                column
-                for column in df.columns
-                if df[column].isna().all()
-            ]
+                    st.write(
+                        "**SQL Table:**",
+                        result["table_name"]
+                    )
 
-            col1, col2, col3 = st.columns(3)
+                    st.write(
+                        "**Dataset Name:**",
+                        result["dataset_name"]
+                    )
 
-            with col1:
-                st.metric(
-                    "Missing Values",
-                    total_missing
-                )
+                    st.info(
+                        "You can now find this dataset "
+                        "in the My Datasets page."
+                    )
 
-            with col2:
-                st.metric(
-                    "Duplicate Rows",
-                    duplicate_rows
-                )
+                except Exception as error:
 
-            with col3:
-                st.metric(
-                    "Empty Columns",
-                    len(empty_columns)
-                )
+                    st.error(
+                        "Unable to save the dataset to MySQL."
+                    )
 
-            if total_missing > 0:
-
-                st.warning(
-                    "Missing values were detected in your dataset."
-                )
-
-                missing_info = df.isna().sum()
-
-                missing_info = missing_info[
-                    missing_info > 0
-                ]
-
-                st.write("Missing values by column:")
-
-                st.dataframe(
-                    missing_info.rename(
-                        "Missing Values"
-                    ),
-                    use_container_width=True
-                )
-
-            else:
-
-                st.success(
-                    "No missing values detected."
-                )
-
-            if duplicate_rows > 0:
-
-                st.warning(
-                    f"{duplicate_rows} duplicate rows detected."
-                )
-
-            else:
-
-                st.success(
-                    "No duplicate rows detected."
-                )
-
-            if empty_columns:
-
-                st.warning(
-                    "Completely empty columns: "
-                    + ", ".join(empty_columns)
-                )
-
-            st.divider()
-
-            st.success(
-                "Dataset validation and profiling completed."
-            )
-
-        # ---------------------------------------------
-        # ERROR HANDLING
-        # ---------------------------------------------
+                    print(f"Dataset storage error: {error}")
 
         except pd.errors.EmptyDataError:
 
@@ -575,84 +588,253 @@ elif page == "Upload Dataset":
 
             st.error(f"Dataset validation failed: {error}")
 
-        except Exception:
+        except Exception as error:
 
             st.error(
                 "Unable to process this file. "
                 "Please check that it is a valid CSV or Excel file."
             )
 
+            print(f"Dataset processing error: {error}")
+
 
 # =========================================================
-# 7. MY DATASETS PAGE
+# 6. MY DATASETS PAGE
 # =========================================================
 
 elif page == "My Datasets":
 
     st.title("🗂️ My Datasets")
 
-    df = st.session_state["dataset_df"]
+    datasets = load_user_datasets()
 
-    if df is not None:
+    if datasets is None:
+        st.stop()
 
-        st.success("You have an uploaded dataset.")
-
-        st.write(
-            f"**Dataset Name:** {st.session_state['dataset_name']}"
-        )
-
-        st.write(
-            f"**Rows:** {len(df):,}"
-        )
-
-        st.write(
-            f"**Columns:** {len(df.columns)}"
-        )
-
-        st.subheader("Dataset Preview")
-
-        st.dataframe(
-            df.head(10),
-            use_container_width=True
-        )
-
-        if st.button("Remove Dataset"):
-
-            st.session_state["dataset_df"] = None
-
-            st.session_state["dataset_name"] = None
-
-            st.success("Dataset removed from the current session.")
-
-            st.rerun()
-
-    else:
+    if not datasets:
 
         st.info(
-            "No dataset uploaded yet. "
+            "No datasets found. "
             "Go to Upload Dataset to upload your first dataset."
         )
 
+    else:
+
+        st.success(
+            f"You have {len(datasets)} stored dataset(s) in MySQL."
+        )
+
+        st.divider()
+
+        st.subheader("Your Stored Datasets")
+
+        # DISPLAY DATASET METADATA
+
+        for dataset in datasets:
+
+            with st.expander(
+                f"{dataset['dataset_name']} "
+                f"(ID: {dataset['dataset_id']})"
+            ):
+
+                col1, col2, col3 = st.columns(3)
+
+                with col1:
+                    st.metric(
+                        "Total Rows",
+                        f"{int(dataset['total_rows'] or 0):,}"
+                    )
+
+                with col2:
+                    st.metric(
+                        "Total Columns",
+                        int(dataset["total_columns"] or 0)
+                    )
+
+                with col3:
+                    st.metric(
+                        "File Type",
+                        str(dataset["file_type"]).upper()
+                    )
+
+                st.divider()
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    st.write(
+                        "**Original File:**",
+                        dataset["original_filename"]
+                    )
+
+                    st.write(
+                        "**File Size:**",
+                        format_file_size(dataset.get("file_size_bytes"))
+                    )
+
+                with col2:
+                    st.write(
+                        "**Uploaded On:**",
+                        format_upload_date(dataset.get("created_at"))
+                    )
+
+                    st.write(
+                        "**SQL Table:**",
+                        dataset["table_name"]
+                    )
+
+        # SELECT DATASET
+
+        st.divider()
+        st.subheader("Preview Dataset")
+
+        selected_dataset = st.selectbox(
+            "Select a dataset",
+            options=datasets,
+            format_func=lambda dataset: (
+                f"{dataset['dataset_name']} "
+                f"(ID: {dataset['dataset_id']})"
+            ),
+            key="selected_dataset"
+        )
+
+        preview_limit = st.selectbox(
+            "Number of rows to preview",
+            options=[10, 25, 50, 100],
+            index=0,
+            key="dataset_preview_limit"
+        )
+
+        if st.button(
+            "Load Dataset Preview",
+            type="primary"
+        ):
+
+            try:
+
+                result = preview_dataset(
+                    dataset_id=selected_dataset["dataset_id"],
+                    user_id=CURRENT_USER_ID,
+                    limit=preview_limit
+                )
+
+                preview_df = pd.DataFrame(
+                    result["data"],
+                    columns=result["columns"]
+                )
+
+                st.success(
+                    f"Preview loaded: "
+                    f"{result['total_rows_returned']} row(s)."
+                )
+
+                st.caption(
+                    f"Stored dataset contains "
+                    f"{int(selected_dataset['total_rows'] or 0):,} rows. "
+                    f"This preview displays up to {preview_limit} rows."
+                )
+
+                st.dataframe(
+                    preview_df,
+                    use_container_width=True
+                )
+
+            except Exception as error:
+
+                st.error(
+                    "Unable to load this dataset preview."
+                )
+
+                print(f"Dataset preview error: {error}")
+
+        # DELETE DATASET
+
+        st.divider()
+        st.subheader("Delete Dataset")
+
+        st.warning(
+            "Deleting a dataset permanently removes its SQL table "
+            "and associated metadata."
+        )
+
+        confirm_delete = st.checkbox(
+            "I understand that this action cannot be easily undone.",
+            key="confirm_dataset_deletion"
+        )
+
+        if st.button(
+            "Delete Selected Dataset",
+            type="secondary",
+            disabled=not confirm_delete
+        ):
+
+            try:
+
+                result = delete_dataset(
+                    dataset_id=selected_dataset["dataset_id"],
+                    user_id=CURRENT_USER_ID
+                )
+
+                st.session_state["dataset_delete_message"] = (
+                    result["message"]
+                )
+
+                st.session_state["confirm_dataset_deletion"] = False
+
+                st.rerun()
+
+            except Exception as error:
+
+                st.error(
+                    "Unable to delete the selected dataset."
+                )
+
+                print(f"Dataset deletion error: {error}")
+
+        if "dataset_delete_message" in st.session_state:
+
+            st.success(
+                st.session_state.pop("dataset_delete_message")
+            )
+
 
 # =========================================================
-# 8. AI DATA ANALYST PAGE
+# 7. AI DATA ANALYST PAGE
 # =========================================================
 
 elif page == "AI Data Analyst":
 
     st.title("🤖 AI Data Analyst")
 
-    df = st.session_state["dataset_df"]
+    datasets = load_user_datasets()
 
-    if df is not None:
+    if datasets is None:
+        st.stop()
+
+    if datasets:
 
         st.success(
-            f"Connected dataset: {st.session_state['dataset_name']}"
+            f"{len(datasets)} dataset(s) available in MySQL."
+        )
+
+        selected_dataset = st.selectbox(
+            "Select a dataset for analysis",
+            options=datasets,
+            format_func=lambda dataset: (
+                f"{dataset['dataset_name']} "
+                f"(ID: {dataset['dataset_id']})"
+            ),
+            key="ai_selected_dataset"
         )
 
         st.write(
-            "The AI chatbot functionality will be implemented "
-            "in a later development phase."
+            f"**Selected dataset:** "
+            f"{selected_dataset['dataset_name']}"
+        )
+
+        st.info(
+            "The AI chatbot and Text-to-SQL functionality "
+            "will be implemented in a later development phase."
         )
 
         user_question = st.chat_input(
@@ -676,35 +858,75 @@ elif page == "AI Data Analyst":
 
 
 # =========================================================
-# 9. ANALYTICS PAGE
+# 8. ANALYTICS PAGE
 # =========================================================
 
 elif page == "Analytics":
 
     st.title("📈 Analytics")
 
-    df = st.session_state["dataset_df"]
+    datasets = load_user_datasets()
 
-    if df is not None:
+    if datasets is None:
+        st.stop()
+
+    if datasets:
+
+        selected_dataset = st.selectbox(
+            "Select a dataset",
+            options=datasets,
+            format_func=lambda dataset: (
+                f"{dataset['dataset_name']} "
+                f"(ID: {dataset['dataset_id']})"
+            ),
+            key="analytics_selected_dataset"
+        )
 
         st.subheader("Numerical Data Summary")
 
-        numerical_df = df.select_dtypes(
-            include="number"
-        )
+        try:
 
-        if not numerical_df.empty:
-
-            st.dataframe(
-                numerical_df.describe(),
-                use_container_width=True
+            result = preview_dataset(
+                dataset_id=selected_dataset["dataset_id"],
+                user_id=CURRENT_USER_ID,
+                limit=100
             )
 
-        else:
-
-            st.info(
-                "No numerical columns found in this dataset."
+            preview_df = pd.DataFrame(
+                result["data"],
+                columns=result["columns"]
             )
+
+            numerical_df = preview_df.select_dtypes(
+                include="number"
+            )
+
+            if not numerical_df.empty:
+
+                st.caption(
+                    "Summary is based on the first "
+                    f"{len(preview_df)} available preview rows, "
+                    "not necessarily the complete dataset."
+                )
+
+                st.dataframe(
+                    numerical_df.describe(),
+                    use_container_width=True
+                )
+
+            else:
+
+                st.info(
+                    "No numerical columns found in this dataset."
+                )
+
+        except Exception as error:
+
+            st.error(
+                "Unable to retrieve dataset information from MySQL."
+            )
+
+            print(f"Analytics error: {error}")
 
     else:
 
