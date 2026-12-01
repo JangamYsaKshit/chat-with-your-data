@@ -2,7 +2,6 @@
 import csv
 import io
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -12,6 +11,7 @@ from backend.dataset_storage import store_dataframe
 from backend.dataset_retrieval import get_user_datasets
 from backend.dataset_preview import preview_dataset
 from backend.dataset_deletion import delete_dataset
+from backend.dataset_analysis import analyze_dataset
 
 
 # =========================================================
@@ -865,6 +865,11 @@ elif page == "Analytics":
 
     st.title("📈 Analytics")
 
+    st.write(
+        "Explore detailed statistics and data quality "
+        "information for your stored datasets."
+    )
+
     datasets = load_user_datasets()
 
     if datasets is None:
@@ -882,36 +887,142 @@ elif page == "Analytics":
             key="analytics_selected_dataset"
         )
 
-        st.subheader("Numerical Data Summary")
-
         try:
 
-            result = preview_dataset(
+            # RUN COMPLETE DATASET ANALYSIS
+
+            result = analyze_dataset(
                 dataset_id=selected_dataset["dataset_id"],
-                user_id=CURRENT_USER_ID,
-                limit=100
+                user_id=CURRENT_USER_ID
             )
 
-            preview_df = pd.DataFrame(
-                result["data"],
-                columns=result["columns"]
+            overview = result["overview"]
+            columns = result["columns"]
+
+            # -------------------------------------------------
+            # 1. DATASET OVERVIEW
+            # -------------------------------------------------
+
+            st.divider()
+            st.subheader("Dataset Overview")
+
+            total_missing = sum(
+                int(column["missing_values"])
+                for column in columns
             )
 
-            numerical_df = preview_df.select_dtypes(
-                include="number"
+            total_unique_values = sum(
+                int(column["unique_values"])
+                for column in columns
             )
 
-            if not numerical_df.empty:
+            col1, col2, col3, col4 = st.columns(4)
 
-                st.caption(
-                    "Summary is based on the first "
-                    f"{len(preview_df)} available preview rows, "
-                    "not necessarily the complete dataset."
+            with col1:
+                st.metric(
+                    "Total Rows",
+                    f"{overview['actual_rows']:,}"
                 )
 
+            with col2:
+                st.metric(
+                    "Total Columns",
+                    overview["total_columns"]
+                )
+
+            with col3:
+                st.metric(
+                    "Missing Values",
+                    f"{total_missing:,}"
+                )
+
+            with col4:
+                st.metric(
+                    "Unique Column Values",
+                    f"{total_unique_values:,}"
+                )
+
+            if overview["row_count_matches"]:
+
+                st.success(
+                    "Database row count matches stored metadata."
+                )
+
+            else:
+
+                st.warning(
+                    "The actual database row count does not "
+                    "match the stored metadata."
+                )
+
+                st.write(
+                    f"Stored rows: {overview['stored_rows']:,}"
+                )
+
+                st.write(
+                    f"Actual rows: {overview['actual_rows']:,}"
+                )
+
+            # -------------------------------------------------
+            # 2. COLUMN QUALITY
+            # -------------------------------------------------
+
+            st.divider()
+            st.subheader("Column Quality Analysis")
+
+            column_quality = pd.DataFrame([
+                {
+                    "Column Name": column["column_name"],
+                    "Data Type": column["data_type"],
+                    "Missing Values": column["missing_values"],
+                    "Unique Values": column["unique_values"]
+                }
+                for column in columns
+            ])
+
+            st.dataframe(
+                column_quality,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            # -------------------------------------------------
+            # 3. NUMERICAL ANALYSIS
+            # -------------------------------------------------
+
+            st.divider()
+            st.subheader("Numerical Data Analysis")
+
+            numerical_columns = [
+                column
+                for column in columns
+                if "numerical_statistics" in column
+            ]
+
+            if numerical_columns:
+
+                numerical_summary = []
+
+                for column in numerical_columns:
+
+                    statistics = column["numerical_statistics"]
+
+                    numerical_summary.append({
+                        "Column": column["column_name"],
+                        "Minimum": statistics["minimum"],
+                        "Maximum": statistics["maximum"],
+                        "Mean": float(statistics["mean"]),
+                        "Standard Deviation": statistics[
+                            "standard_deviation"
+                        ]
+                    })
+
+                numerical_df = pd.DataFrame(numerical_summary)
+
                 st.dataframe(
-                    numerical_df.describe(),
-                    use_container_width=True
+                    numerical_df,
+                    use_container_width=True,
+                    hide_index=True
                 )
 
             else:
@@ -920,10 +1031,63 @@ elif page == "Analytics":
                     "No numerical columns found in this dataset."
                 )
 
+            # -------------------------------------------------
+            # 4. CATEGORICAL ANALYSIS
+            # -------------------------------------------------
+
+            st.divider()
+            st.subheader("Categorical Data Analysis")
+
+            categorical_columns = [
+                column
+                for column in columns
+                if "top_values" in column
+            ]
+
+            if categorical_columns:
+
+                for column in categorical_columns:
+
+                    with st.expander(
+                        f"{column['column_name']} - Top Values"
+                    ):
+
+                        top_values = column["top_values"]
+
+                        if top_values:
+
+                            top_values_df = pd.DataFrame(
+                                top_values
+                            )
+
+                            st.dataframe(
+                                top_values_df,
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                            chart_df = top_values_df.set_index(
+                                "value"
+                            )[["count"]]
+
+                            st.bar_chart(chart_df)
+
+                        else:
+
+                            st.info(
+                                "No categorical values available."
+                            )
+
+            else:
+
+                st.info(
+                    "No categorical columns found in this dataset."
+                )
+
         except Exception as error:
 
             st.error(
-                "Unable to retrieve dataset information from MySQL."
+                "Unable to generate dataset analytics."
             )
 
             print(f"Analytics error: {error}")
