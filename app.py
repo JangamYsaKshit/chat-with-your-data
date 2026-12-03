@@ -13,6 +13,9 @@ from backend.dataset_preview import preview_dataset
 from backend.dataset_deletion import delete_dataset
 from backend.dataset_analysis import analyze_dataset
 
+from backend.chatbot.data_analyst import analyze_dataset_question
+from backend.chatbot.conversation_manager import get_conversation_history
+
 
 # =========================================================
 # 1. APPLICATION CONFIGURATION
@@ -806,56 +809,162 @@ elif page == "AI Data Analyst":
 
     st.title("🤖 AI Data Analyst")
 
+    st.write(
+        "Ask questions about your uploaded dataset using natural language. "
+        "The AI will generate SQL, execute it, and explain the results."
+    )
+
     datasets = load_user_datasets()
 
     if datasets is None:
         st.stop()
 
-    if datasets:
-
-        st.success(
-            f"{len(datasets)} dataset(s) available in MySQL."
-        )
-
-        selected_dataset = st.selectbox(
-            "Select a dataset for analysis",
-            options=datasets,
-            format_func=lambda dataset: (
-                f"{dataset['dataset_name']} "
-                f"(ID: {dataset['dataset_id']})"
-            ),
-            key="ai_selected_dataset"
-        )
-
-        st.write(
-            f"**Selected dataset:** "
-            f"{selected_dataset['dataset_name']}"
-        )
-
-        st.info(
-            "The AI chatbot and Text-to-SQL functionality "
-            "will be implemented in a later development phase."
-        )
-
-        user_question = st.chat_input(
-            "Ask a question about your dataset..."
-        )
-
-        if user_question:
-
-            st.chat_message("user").write(user_question)
-
-            st.chat_message("assistant").write(
-                "AI analysis is not connected yet. "
-                "We will implement this feature in the chatbot phase."
-            )
-
-    else:
-
+    if not datasets:
         st.warning(
             "Please upload a dataset before using the AI Data Analyst."
         )
+        st.stop()
 
+    selected_dataset = st.selectbox(
+        "Select a dataset for analysis",
+        options=datasets,
+        format_func=lambda dataset: (
+            f"{dataset['dataset_name']} "
+            f"(ID: {dataset['dataset_id']})"
+        ),
+        key="ai_selected_dataset"
+    )
+
+    selected_dataset_id = int(selected_dataset["dataset_id"])
+
+    st.write(f"**Selected dataset:** {selected_dataset['dataset_name']}")
+
+    # Keep one active conversation per selected dataset in this session.
+    # Changing the dataset starts a fresh conversation.
+    previous_dataset_id = st.session_state.get("ai_active_dataset_id")
+
+    if previous_dataset_id != selected_dataset_id:
+        st.session_state["ai_active_dataset_id"] = selected_dataset_id
+        st.session_state["ai_active_conversation_id"] = None
+
+    if "ai_active_conversation_id" not in st.session_state:
+        st.session_state["ai_active_conversation_id"] = None
+
+    conversation_id = st.session_state["ai_active_conversation_id"]
+
+    st.divider()
+    st.subheader("Chat with your dataset")
+
+    # Restore messages from MySQL when an active conversation exists.
+    if conversation_id is not None:
+        try:
+            conversation_history = get_conversation_history(
+                conversation_id=int(conversation_id),
+                user_id=CURRENT_USER_ID
+            )
+
+            for message in conversation_history:
+                with st.chat_message(message["role"]):
+                    st.markdown(message["content"])
+
+                    generated_sql = message.get("generated_sql")
+                    if generated_sql:
+                        with st.expander("View generated SQL"):
+                            st.code(generated_sql, language="sql")
+
+        except Exception as error:
+            st.error(
+                "Unable to load this conversation. "
+                "Start a new conversation and try again."
+            )
+            print(f"Conversation history error: {error}")
+            st.session_state["ai_active_conversation_id"] = None
+            st.stop()
+
+    user_question = st.chat_input(
+        "Ask a question about your dataset..."
+    )
+
+    if user_question:
+        with st.chat_message("user"):
+            st.markdown(user_question)
+
+        try:
+            with st.chat_message("assistant"):
+                with st.spinner("Analyzing your question..."):
+                    response = analyze_dataset_question(
+                        dataset_id=selected_dataset_id,
+                        user_id=CURRENT_USER_ID,
+                        user_question=user_question,
+                        conversation_id=conversation_id
+                    )
+
+                # Store the returned ID so follow-up questions use
+                # the same conversation in this browser session.
+                returned_conversation_id = response.get("conversation_id")
+                if returned_conversation_id is not None:
+                    st.session_state["ai_active_conversation_id"] = int(
+                        returned_conversation_id
+                    )
+
+                answer = response.get("answer")
+                if answer:
+                    st.markdown(answer)
+                else:
+                    st.warning(
+                        response.get(
+                            "message",
+                            "The AI could not generate an answer for this question."
+                        )
+                    )
+
+                generated_sql = response.get("sql")
+                if generated_sql:
+                    with st.expander("View generated SQL"):
+                        st.code(generated_sql, language="sql")
+
+                query_results = response.get("results")
+                if isinstance(query_results, dict):
+                    result_columns = query_results.get("columns", [])
+                    result_rows = query_results.get("rows", [])
+
+                    if result_columns:
+                        results_df = pd.DataFrame(
+                            result_rows,
+                            columns=result_columns
+                        )
+
+                        st.subheader("Query Results")
+                        st.dataframe(
+                            results_df,
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    elif query_results.get("success") is False:
+                        st.warning(
+                            query_results.get(
+                                "message",
+                                "The query did not return results."
+                            )
+                        )
+
+                if response.get("success") is False and not answer:
+                    st.info(
+                        "You can rephrase your question and try again."
+                    )
+
+        except Exception as error:
+            st.error(
+                "An error occurred while analyzing your question. "
+                "Please check the backend and database connection."
+            )
+            print(f"AI Data Analyst error: {error}")
+
+    st.caption(
+        "Conversation messages and generated SQL are saved in MySQL. "
+        "Query result tables are displayed when generated; they are not "
+        "currently stored for restoration after a page refresh."
+    )
 
 # =========================================================
 # 8. ANALYTICS PAGE

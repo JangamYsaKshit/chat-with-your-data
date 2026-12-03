@@ -8,14 +8,20 @@ from backend.chatbot.prompt_builder import build_sql_prompt
 MODEL_NAME = "openai/gpt-oss-120b"
 
 
-def generate_sql(schema, user_question):
+def generate_sql(schema, user_question, conversation_history=None):
     """
-    Generate a MySQL query using the dataset schema
-    and the user's natural-language question.
+    Generate a MySQL query using:
+    - Dataset schema
+    - Current user question
+    - Previous conversation history
     """
 
-    # 1. Build the prompt
-    messages = build_sql_prompt(schema, user_question)
+    # 1. Build the prompt with conversation history
+    messages = build_sql_prompt(
+        schema,
+        user_question,
+        conversation_history=conversation_history
+    )
 
     # 2. Send the prompt to Groq
     response = client.chat.completions.create(

@@ -12,10 +12,17 @@ from backend.chatbot.llm_client import client
 MODEL_NAME = "openai/gpt-oss-120b"
 
 
-def send_message(conversation_id, user_message):
+def send_message(
+    conversation_id,
+    user_id,
+    dataset_id,
+    user_message
+):
     """
-    Send a user message to Groq and return the AI response.
-    Maintains conversation history for follow-up questions.
+    Send a message to Groq and return the AI response.
+
+    Conversation history is stored in MySQL.
+    Each conversation belongs to a user and a dataset.
     """
 
     # 1. Validate user message
@@ -24,17 +31,24 @@ def send_message(conversation_id, user_message):
 
     # 2. Create a conversation if no ID was provided
     if conversation_id is None:
-        conversation_id = create_conversation()
+        conversation_id = create_conversation(
+            user_id=user_id,
+            dataset_id=dataset_id
+        )
 
-    # 3. Store the user's message
+    # 3. Store the user's message in MySQL
     add_message(
-        conversation_id,
-        "user",
-        user_message.strip()
+        conversation_id=conversation_id,
+        user_id=user_id,
+        role="user",
+        content=user_message.strip()
     )
 
-    # 4. Retrieve conversation history
-    history = get_conversation_history(conversation_id)
+    # 4. Retrieve conversation history from MySQL
+    history = get_conversation_history(
+        conversation_id=conversation_id,
+        user_id=user_id
+    )
 
     # 5. Prepare messages for Groq
     messages = [
@@ -69,11 +83,12 @@ def send_message(conversation_id, user_message):
     if not ai_response:
         raise RuntimeError("The AI returned an empty response.")
 
-    # 8. Store AI response
+    # 8. Store AI response in MySQL
     add_message(
-        conversation_id,
-        "assistant",
-        ai_response
+        conversation_id=conversation_id,
+        user_id=user_id,
+        role="assistant",
+        content=ai_response
     )
 
     # 9. Return conversation ID and AI response
