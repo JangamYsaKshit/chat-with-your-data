@@ -1,30 +1,28 @@
 
+import logging
+import re
+
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.db_connection import engine
+from backend.chatbot.sql_validator import validate_sql
 
 
-# Maximum number of rows returned to the user
+logger = logging.getLogger(__name__)
+
 MAX_ROWS = 500
+QUERY_TIMEOUT_MS = 10000
 
 
 def execute_query(validated_query):
     """
-    Execute a SQL query that has already passed SQL validation.
+    Execute a validated, read-only dataset query.
 
-    Parameters:
-        validated_query (dict): Result returned by validate_sql().
-
-    Returns:
-        dict: Query results, column names, row count and truncation status.
-
-    Raises:
-        ValueError: If the validated query is invalid.
-        RuntimeError: If database execution fails.
+    Returns a structured result containing rows, columns,
+    row count and truncation status.
     """
 
-    # 1. Validate the input structure
     if not isinstance(validated_query, dict):
         raise ValueError("Invalid validated query.")
 
@@ -37,33 +35,46 @@ def execute_query(validated_query):
     if not isinstance(sql_query, str) or not sql_query.strip():
         raise ValueError("SQL query cannot be empty.")
 
-    if not isinstance(table_name, str) or not table_name.strip():
+    if not isinstance(table_name, str):
         raise ValueError("Invalid dataset table name.")
 
-    # 2. Execute the query
+    # Revalidate instead of trusting the supplied dictionary.
+    verified_query = validate_sql(
+        sql_query,
+        table_name
+    )
+
+    sql_query = verified_query["sql"]
+
+    # MySQL optimizer hint for SELECT execution time.
+    sql_query = re.sub(
+        r"^\s*SELECT\b",
+        f"SELECT /*+ MAX_EXECUTION_TIME({QUERY_TIMEOUT_MS}) */",
+        sql_query,
+        count=1,
+        flags=re.IGNORECASE
+    )
+
     try:
         with engine.connect() as connection:
 
             result = connection.execute(text(sql_query))
 
-            # 3. Retrieve column names
             columns = list(result.keys())
 
-            # 4. Fetch one extra row to detect truncation
             rows = result.fetchmany(MAX_ROWS + 1)
 
             truncated = len(rows) > MAX_ROWS
 
-            # 5. Keep only the permitted number of rows
             rows = rows[:MAX_ROWS]
 
-            # 6. Convert database rows into dictionaries
             data = [
                 dict(row._mapping)
                 for row in rows
             ]
 
-            # 7. Return structured results
+            result.close()
+
             return {
                 "success": True,
                 "columns": columns,
@@ -75,7 +86,9 @@ def execute_query(validated_query):
             }
 
     except SQLAlchemyError as error:
-        # Avoid exposing database credentials or internal details
+        logger.exception("Database query execution failed.")
+
         raise RuntimeError(
-            "Database query execution failed."
+            "Database query execution failed. "
+            "Please check your question and try again."
         ) from error

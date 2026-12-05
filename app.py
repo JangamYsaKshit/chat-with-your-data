@@ -334,7 +334,228 @@ def display_dataset_quality(df):
 
 
 # =========================================================
-# 3. SIDEBAR NAVIGATION
+# 3. CHART GENERATION AND RESULT CACHE
+# =========================================================
+
+def create_fallback_visualization(results_df):
+    """
+    Create a fallback bar chart from query results.
+
+    Uses the first categorical column and first numerical
+    column. Returns a Plotly figure or None.
+    """
+
+    if results_df is None or results_df.empty:
+        return None
+
+    if len(results_df.columns) < 2:
+        return None
+
+    try:
+
+        import plotly.express as px
+
+        chart_df = results_df.copy()
+
+        numeric_columns = []
+        categorical_columns = []
+
+        for column in chart_df.columns:
+
+            converted = pd.to_numeric(
+                chart_df[column],
+                errors="coerce"
+            )
+
+            non_null_mask = chart_df[column].notna()
+
+            if (
+                non_null_mask.any()
+                and converted[non_null_mask].notna().all()
+            ):
+                chart_df[column] = converted
+                numeric_columns.append(column)
+
+            else:
+                categorical_columns.append(column)
+
+        if not numeric_columns or not categorical_columns:
+            return None
+
+        category_column = categorical_columns[0]
+        value_column = numeric_columns[0]
+
+        chart_df = chart_df.dropna(
+            subset=[
+                category_column,
+                value_column
+            ]
+        )
+
+        if chart_df.empty:
+            return None
+
+        chart_df[category_column] = (
+            chart_df[category_column]
+            .astype(str)
+            .replace({
+                "None": "Uncategorized",
+                "nan": "Uncategorized"
+            })
+        )
+
+        figure = px.bar(
+            chart_df,
+            x=category_column,
+            y=value_column,
+            title=f"{value_column} by {category_column}",
+            labels={
+                category_column: category_column,
+                value_column: value_column
+            },
+            text=value_column
+        )
+
+        figure.update_traces(
+            texttemplate="%{text:,.2f}",
+            textposition="outside"
+        )
+
+        figure.update_layout(
+            xaxis_title=category_column,
+            yaxis_title=value_column,
+            xaxis_tickangle=-30,
+            uniformtext_minsize=8,
+            uniformtext_mode="hide"
+        )
+
+        return figure
+
+    except Exception as error:
+
+        print(f"Fallback visualization error: {error}")
+
+        return None
+
+
+def save_query_results(conversation_id, query_results):
+    """
+    Save query results in Streamlit session state.
+
+    Results are stored as columns and rows rather than
+    storing a Plotly figure. This allows the figure to be
+    recreated whenever Streamlit reruns the application.
+    """
+
+    if conversation_id is None:
+        return
+
+    if not isinstance(query_results, dict):
+        return
+
+    columns = query_results.get("columns", [])
+    rows = query_results.get("rows", [])
+
+    if not columns:
+        return
+
+    if "ai_query_cache" not in st.session_state:
+        st.session_state["ai_query_cache"] = {}
+
+    cache_key = (
+        CURRENT_USER_ID,
+        int(conversation_id)
+    )
+
+    st.session_state["ai_query_cache"][cache_key] = {
+        "columns": columns,
+        "rows": rows
+    }
+
+
+def get_cached_query_results(conversation_id):
+    """Retrieve cached query results for a conversation."""
+
+    if conversation_id is None:
+        return None
+
+    cache = st.session_state.get(
+        "ai_query_cache",
+        {}
+    )
+
+    cache_key = (
+        CURRENT_USER_ID,
+        int(conversation_id)
+    )
+
+    return cache.get(cache_key)
+
+
+def display_query_results_and_chart(query_results):
+    """
+    Display query results and recreate their chart.
+
+    This function is used both immediately after a new
+    question and when restoring a conversation.
+    """
+
+    if not isinstance(query_results, dict):
+        return
+
+    columns = query_results.get("columns", [])
+    rows = query_results.get("rows", [])
+
+    if not columns:
+        return
+
+    try:
+
+        results_df = pd.DataFrame(
+            rows,
+            columns=columns
+        )
+
+        if results_df.empty:
+            return
+
+        st.subheader("Query Results")
+
+        st.dataframe(
+            results_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        figure = create_fallback_visualization(
+            results_df
+        )
+
+        if figure is not None:
+
+            st.divider()
+            st.subheader("Data Visualization")
+
+            st.caption(
+                "Automatically generated from query results."
+            )
+
+            st.plotly_chart(
+                figure,
+                use_container_width=True
+            )
+
+    except Exception as error:
+
+        st.error(
+            "Unable to display query results or visualization."
+        )
+
+        print(f"Query result display error: {error}")
+
+
+# =========================================================
+# 4. SIDEBAR NAVIGATION
 # =========================================================
 
 st.sidebar.title("📊 Chat With Your Data")
@@ -359,7 +580,7 @@ st.sidebar.info(
 
 
 # =========================================================
-# 4. HOME PAGE
+# 5. HOME PAGE
 # =========================================================
 
 if page == "Home":
@@ -415,7 +636,7 @@ if page == "Home":
 
 
 # =========================================================
-# 5. UPLOAD DATASET PAGE
+# 6. UPLOAD DATASET PAGE
 # =========================================================
 
 elif page == "Upload Dataset":
@@ -589,7 +810,7 @@ elif page == "Upload Dataset":
 
 
 # =========================================================
-# 6. MY DATASETS PAGE
+# 7. MY DATASETS PAGE
 # =========================================================
 
 elif page == "My Datasets":
@@ -782,7 +1003,7 @@ elif page == "My Datasets":
 
 
 # =========================================================
-# 7. AI DATA ANALYST PAGE
+# 8. AI DATA ANALYST PAGE
 # =========================================================
 
 elif page == "AI Data Analyst":
@@ -838,6 +1059,9 @@ elif page == "AI Data Analyst":
     if "ai_active_conversation_id" not in st.session_state:
         st.session_state["ai_active_conversation_id"] = None
 
+    if "ai_query_cache" not in st.session_state:
+        st.session_state["ai_query_cache"] = {}
+
     # -----------------------------------------------------
     # DISPLAY FLASH MESSAGES
     # -----------------------------------------------------
@@ -879,7 +1103,6 @@ elif page == "AI Data Analyst":
         "ai_active_conversation_id"
     )
 
-    # Check that the active conversation belongs to this dataset.
     if active_conversation_id not in available_conversation_ids:
 
         active_conversation_id = None
@@ -905,7 +1128,16 @@ elif page == "AI Data Analyst":
         ):
 
             st.session_state["ai_active_conversation_id"] = None
-            st.session_state.pop("ai_conversation_selector", None)
+
+            st.session_state.pop(
+                "ai_conversation_selector",
+                None
+            )
+
+            st.session_state.pop(
+                "confirm_conversation_deletion",
+                None
+            )
 
             st.rerun()
 
@@ -972,8 +1204,6 @@ elif page == "AI Data Analyst":
                 f"Conversation {conversation_id}"
             )
 
-            # RENAME CONVERSATION
-
             with st.expander("✏️ Rename Conversation"):
 
                 with st.form(
@@ -1023,8 +1253,6 @@ elif page == "AI Data Analyst":
                                 f"Conversation rename error: {error}"
                             )
 
-            # DELETE CONVERSATION
-
             with st.expander("🗑️ Delete Conversation"):
 
                 st.warning(
@@ -1060,6 +1288,17 @@ elif page == "AI Data Analyst":
 
                         st.session_state.pop(
                             "confirm_conversation_deletion",
+                            None
+                        )
+
+                        # Remove cached results for deleted conversation.
+                        cache_key = (
+                            CURRENT_USER_ID,
+                            int(conversation_id)
+                        )
+
+                        st.session_state["ai_query_cache"].pop(
+                            cache_key,
                             None
                         )
 
@@ -1122,7 +1361,8 @@ elif page == "AI Data Analyst":
 
             conversation_history = get_conversation_history(
                 conversation_id=int(conversation_id),
-                user_id=CURRENT_USER_ID
+                user_id=CURRENT_USER_ID,
+                dataset_id=selected_dataset_id
             )
 
             for message in conversation_history:
@@ -1137,6 +1377,17 @@ elif page == "AI Data Analyst":
 
                         with st.expander("View generated SQL"):
                             st.code(generated_sql, language="sql")
+
+            # Restore the latest cached query result and chart.
+            cached_results = get_cached_query_results(
+                conversation_id
+            )
+
+            if cached_results is not None:
+
+                display_query_results_and_chart(
+                    cached_results
+                )
 
         except Exception as error:
 
@@ -1184,8 +1435,17 @@ elif page == "AI Data Analyst":
 
                 if returned_conversation_id is not None:
 
-                    st.session_state["ai_active_conversation_id"] = int(
+                    returned_conversation_id = int(
                         returned_conversation_id
+                    )
+
+                    st.session_state["ai_active_conversation_id"] = (
+                        returned_conversation_id
+                    )
+
+                    st.session_state.pop(
+                        "ai_conversation_selector",
+                        None
                     )
 
                 answer = response.get("answer")
@@ -1201,7 +1461,10 @@ elif page == "AI Data Analyst":
                         )
                     )
 
-                # Display generated SQL.
+                # -----------------------------------------
+                # DISPLAY GENERATED SQL
+                # -----------------------------------------
+
                 generated_sql = response.get("sql")
 
                 if generated_sql:
@@ -1209,46 +1472,38 @@ elif page == "AI Data Analyst":
                     with st.expander("View generated SQL"):
                         st.code(generated_sql, language="sql")
 
-                # Display query results.
+                # -----------------------------------------
+                # SAVE AND DISPLAY QUERY RESULTS
+                # -----------------------------------------
+
                 query_results = response.get("results")
 
-                if isinstance(query_results, dict):
+                active_result_conversation_id = (
+                    returned_conversation_id
+                    if returned_conversation_id is not None
+                    else conversation_id
+                )
 
-                    result_columns = query_results.get("columns", [])
-                    result_rows = query_results.get("rows", [])
+                if query_results:
 
-                    if result_columns:
+                    save_query_results(
+                        active_result_conversation_id,
+                        query_results
+                    )
 
-                        results_df = pd.DataFrame(
-                            result_rows,
-                            columns=result_columns
-                        )
+                    display_query_results_and_chart(
+                        query_results
+                    )
 
-                        st.subheader("Query Results")
-
-                        st.dataframe(
-                            results_df,
-                            use_container_width=True,
-                            hide_index=True
-                        )
-
-                    elif query_results.get("success") is False:
-
-                        st.warning(
-                            query_results.get(
-                                "message",
-                                "The query did not return results."
-                            )
-                        )
+                # -----------------------------------------
+                # ERROR HANDLING
+                # -----------------------------------------
 
                 if response.get("success") is False and not answer:
 
                     st.info(
                         "You can rephrase your question and try again."
                     )
-
-                # Refresh to update the conversation selector.
-                st.rerun()
 
         except Exception as error:
 
@@ -1263,13 +1518,13 @@ elif page == "AI Data Analyst":
 
     st.caption(
         "Conversation messages and generated SQL are saved in MySQL. "
-        "Query result tables are displayed when generated; they are not "
-        "currently stored for restoration after a page refresh."
+        "Query results and charts are cached for the current session. "
+        "They are not yet permanently stored in MySQL."
     )
 
 
 # =========================================================
-# 8. ANALYTICS PAGE
+# 9. ANALYTICS PAGE
 # =========================================================
 
 elif page == "Analytics":
