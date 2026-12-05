@@ -3,10 +3,12 @@ from backend.chatbot.schema_retriever import get_dataset_schema
 from backend.chatbot.sql_generator import generate_sql
 from backend.chatbot.sql_validator import validate_sql
 from backend.chatbot.query_executor import execute_query
+
 from backend.chatbot.result_formatter import (
     format_query_results,
     format_results_for_ai
 )
+
 from backend.chatbot.response_generator import generate_response
 
 from backend.chatbot.conversation_manager import (
@@ -15,6 +17,29 @@ from backend.chatbot.conversation_manager import (
     get_conversation_history
 )
 
+
+# =========================================================
+# 1. GENERATE CONVERSATION TITLE
+# =========================================================
+
+def generate_conversation_title(user_question, max_length=50):
+    """
+    Create a conversation title from the user's first question.
+
+    Limits the title to max_length characters.
+    """
+
+    title = user_question.strip()
+
+    if len(title) > max_length:
+        title = title[:max_length - 3].rstrip() + "..."
+
+    return title
+
+
+# =========================================================
+# 2. ANALYZE DATASET QUESTION
+# =========================================================
 
 def analyze_dataset_question(
     dataset_id,
@@ -25,33 +50,62 @@ def analyze_dataset_question(
     """
     Analyze a user's question about a selected dataset.
 
-    Supports follow-up questions using conversation history.
-    Stores conversations and messages in MySQL.
+    Features:
+    - Generates SQL from natural-language questions.
+    - Supports follow-up questions using conversation history.
+    - Automatically generates conversation titles.
+    - Stores conversations and messages in MySQL.
+    - Validates and executes generated SQL.
+    - Generates natural-language answers.
     """
 
-    # Step 1: Validate user question
+    # -----------------------------------------------------
+    # STEP 1: VALIDATE USER QUESTION
+    # -----------------------------------------------------
+
     if not isinstance(user_question, str) or not user_question.strip():
         raise ValueError("User question cannot be empty.")
 
     user_question = user_question.strip()
 
-    # Step 2: Retrieve dataset schema and verify ownership
-    schema = get_dataset_schema(dataset_id, user_id)
+    # -----------------------------------------------------
+    # STEP 2: RETRIEVE DATASET SCHEMA
+    # -----------------------------------------------------
 
-    # Step 3: Create a conversation if no ID was provided
+    schema = get_dataset_schema(
+        dataset_id,
+        user_id
+    )
+
+    # -----------------------------------------------------
+    # STEP 3: CREATE A NEW CONVERSATION IF REQUIRED
+    # -----------------------------------------------------
+
     if conversation_id is None:
-        conversation_id = create_conversation(
-            user_id=user_id,
-            dataset_id=dataset_id
+
+        conversation_title = generate_conversation_title(
+            user_question
         )
 
-    # Step 4: Retrieve previous conversation history
+        conversation_id = create_conversation(
+            user_id=user_id,
+            dataset_id=dataset_id,
+            conversation_title=conversation_title
+        )
+
+    # -----------------------------------------------------
+    # STEP 4: RETRIEVE PREVIOUS CONVERSATION HISTORY
+    # -----------------------------------------------------
+
     history = get_conversation_history(
         conversation_id=conversation_id,
         user_id=user_id
     )
 
-    # Step 5: Store the current user's question
+    # -----------------------------------------------------
+    # STEP 5: SAVE USER QUESTION
+    # -----------------------------------------------------
+
     add_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -59,7 +113,10 @@ def analyze_dataset_question(
         content=user_question
     )
 
-    # Step 6: Generate SQL using previous conversation history
+    # -----------------------------------------------------
+    # STEP 6: GENERATE SQL
+    # -----------------------------------------------------
+
     sql_result = generate_sql(
         schema,
         user_question,
@@ -69,8 +126,12 @@ def analyze_dataset_question(
     sql_query = sql_result.get("sql")
     sql_explanation = sql_result.get("explanation")
 
-    # Step 7: Handle SQL generation failure
+    # -----------------------------------------------------
+    # STEP 7: HANDLE SQL GENERATION FAILURE
+    # -----------------------------------------------------
+
     if not sql_query:
+
         failure_message = (
             sql_explanation or "Unable to generate SQL."
         )
@@ -91,30 +152,49 @@ def analyze_dataset_question(
             "conversation_id": conversation_id
         }
 
-    # Step 8: Validate SQL
+    # -----------------------------------------------------
+    # STEP 8: VALIDATE GENERATED SQL
+    # -----------------------------------------------------
+
     validated_query = validate_sql(
         sql_query,
         schema["table_name"]
     )
 
-    # Step 9: Execute SQL
-    query_result = execute_query(validated_query)
+    # -----------------------------------------------------
+    # STEP 9: EXECUTE VALIDATED SQL
+    # -----------------------------------------------------
 
-    # Step 10: Format query results
-    formatted_result = format_query_results(query_result)
+    query_result = execute_query(
+        validated_query
+    )
+
+    # -----------------------------------------------------
+    # STEP 10: FORMAT QUERY RESULTS
+    # -----------------------------------------------------
+
+    formatted_result = format_query_results(
+        query_result
+    )
 
     ai_friendly_results = format_results_for_ai(
         formatted_result
     )
 
-    # Step 11: Generate natural-language explanation
+    # -----------------------------------------------------
+    # STEP 11: GENERATE NATURAL-LANGUAGE ANSWER
+    # -----------------------------------------------------
+
     ai_answer = generate_response(
         user_question,
         sql_explanation,
         ai_friendly_results
     )
 
-    # Step 12: Store AI response and generated SQL
+    # -----------------------------------------------------
+    # STEP 12: SAVE ASSISTANT RESPONSE
+    # -----------------------------------------------------
+
     add_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -123,7 +203,10 @@ def analyze_dataset_question(
         generated_sql=validated_query["sql"]
     )
 
-    # Step 13: Return complete response
+    # -----------------------------------------------------
+    # STEP 13: RETURN COMPLETE RESPONSE
+    # -----------------------------------------------------
+
     return {
         "success": True,
         "message": "Analysis completed successfully.",

@@ -4,38 +4,48 @@ from sqlalchemy import text
 from backend.db_connection import engine
 
 
-def create_conversation(user_id, dataset_id, conversation_title=None):
+# =========================================================
+# 1. CREATE CONVERSATION
+# =========================================================
+
+def create_conversation(
+    user_id,
+    dataset_id,
+    conversation_title=None
+):
     """
-    Create a new conversation in MySQL.
+    Create a new conversation for a user and dataset.
 
-    The user must own the selected dataset.
-
-    Returns:
-        int: The newly created conversation ID.
+    Verifies that the dataset belongs to the user.
+    Returns the newly created conversation ID.
     """
 
-    if not isinstance(user_id, int) or user_id <= 0:
-        raise ValueError("Invalid user ID.")
+    check_dataset_query = text("""
+        SELECT dataset_id
+        FROM datasets
+        WHERE dataset_id = :dataset_id
+          AND user_id = :user_id
+    """)
 
-    if not isinstance(dataset_id, int) or dataset_id <= 0:
-        raise ValueError("Invalid dataset ID.")
+    insert_conversation_query = text("""
+        INSERT INTO conversations (
+            user_id,
+            dataset_id,
+            title
+        )
+        VALUES (
+            :user_id,
+            :dataset_id,
+            :title
+        )
+    """)
 
-    if conversation_title is not None:
-        if not isinstance(conversation_title, str):
-            raise ValueError("Conversation title must be a string.")
-
-        conversation_title = conversation_title.strip() or None
+    title = conversation_title or "New Conversation"
 
     with engine.begin() as connection:
 
-        # Verify that the dataset belongs to this user.
         dataset = connection.execute(
-            text("""
-                SELECT dataset_id
-                FROM datasets
-                WHERE dataset_id = :dataset_id
-                  AND user_id = :user_id
-            """),
+            check_dataset_query,
             {
                 "dataset_id": dataset_id,
                 "user_id": user_id
@@ -44,34 +54,27 @@ def create_conversation(user_id, dataset_id, conversation_title=None):
 
         if dataset is None:
             raise ValueError(
-                "Dataset not found or you do not have permission to access it."
+                "Dataset not found or you do not have permission "
+                "to access it."
             )
 
-        # Create the conversation.
         result = connection.execute(
-            text("""
-                INSERT INTO conversations (
-                    user_id,
-                    dataset_id,
-                    conversation_title
-                )
-                VALUES (
-                    :user_id,
-                    :dataset_id,
-                    :conversation_title
-                )
-            """),
+            insert_conversation_query,
             {
                 "user_id": user_id,
                 "dataset_id": dataset_id,
-                "conversation_title": conversation_title
+                "title": title
             }
         )
 
         conversation_id = result.lastrowid
 
-    return conversation_id
+    return int(conversation_id)
 
+
+# =========================================================
+# 2. ADD MESSAGE
+# =========================================================
 
 def add_message(
     conversation_id,
@@ -81,33 +84,53 @@ def add_message(
     generated_sql=None
 ):
     """
-    Save a message in MySQL.
+    Save a user or assistant message to MySQL.
 
-    Only the owner of the conversation can add messages.
+    Verifies that the conversation belongs to the user.
+    Updates the conversation's updated_at timestamp.
     """
 
-    if not isinstance(conversation_id, int) or conversation_id <= 0:
-        raise ValueError("Invalid conversation ID.")
-
-    if not isinstance(user_id, int) or user_id <= 0:
-        raise ValueError("Invalid user ID.")
-
-    if role not in ["user", "assistant"]:
-        raise ValueError("Invalid message role.")
+    if role not in ("user", "assistant"):
+        raise ValueError(
+            "Invalid message role. Use 'user' or 'assistant'."
+        )
 
     if not isinstance(content, str) or not content.strip():
         raise ValueError("Message content cannot be empty.")
 
+    check_conversation_query = text("""
+        SELECT conversation_id
+        FROM conversations
+        WHERE conversation_id = :conversation_id
+          AND user_id = :user_id
+    """)
+
+    insert_message_query = text("""
+        INSERT INTO messages (
+            conversation_id,
+            role,
+            message_content,
+            generated_sql
+        )
+        VALUES (
+            :conversation_id,
+            :role,
+            :message_content,
+            :generated_sql
+        )
+    """)
+
+    update_conversation_query = text("""
+        UPDATE conversations
+        SET updated_at = CURRENT_TIMESTAMP
+        WHERE conversation_id = :conversation_id
+          AND user_id = :user_id
+    """)
+
     with engine.begin() as connection:
 
-        # Verify conversation ownership.
         conversation = connection.execute(
-            text("""
-                SELECT conversation_id
-                FROM conversations
-                WHERE conversation_id = :conversation_id
-                  AND user_id = :user_id
-            """),
+            check_conversation_query,
             {
                 "conversation_id": conversation_id,
                 "user_id": user_id
@@ -116,25 +139,12 @@ def add_message(
 
         if conversation is None:
             raise ValueError(
-                "Conversation not found or you do not have permission to access it."
+                "Conversation not found or you do not have permission "
+                "to access it."
             )
 
-        # Insert the message.
-        connection.execute(
-            text("""
-                INSERT INTO messages (
-                    conversation_id,
-                    role,
-                    message_content,
-                    generated_sql
-                )
-                VALUES (
-                    :conversation_id,
-                    :role,
-                    :message_content,
-                    :generated_sql
-                )
-            """),
+        result = connection.execute(
+            insert_message_query,
             {
                 "conversation_id": conversation_id,
                 "role": role,
@@ -143,110 +153,197 @@ def add_message(
             }
         )
 
-        # Update the conversation's updated_at timestamp.
         connection.execute(
-            text("""
-                UPDATE conversations
-                SET updated_at = CURRENT_TIMESTAMP
-                WHERE conversation_id = :conversation_id
-            """),
-            {
-                "conversation_id": conversation_id
-            }
-        )
-
-    return True
-
-
-def get_conversation_history(conversation_id, user_id):
-    """
-    Retrieve conversation messages from MySQL.
-
-    Only the conversation owner can retrieve its messages.
-    Returns messages in chronological order.
-    """
-
-    if not isinstance(conversation_id, int) or conversation_id <= 0:
-        raise ValueError("Invalid conversation ID.")
-
-    if not isinstance(user_id, int) or user_id <= 0:
-        raise ValueError("Invalid user ID.")
-
-    with engine.connect() as connection:
-
-        # Verify conversation ownership.
-        conversation = connection.execute(
-            text("""
-                SELECT conversation_id
-                FROM conversations
-                WHERE conversation_id = :conversation_id
-                  AND user_id = :user_id
-            """),
+            update_conversation_query,
             {
                 "conversation_id": conversation_id,
                 "user_id": user_id
             }
-        ).fetchone()
+        )
 
-        if conversation is None:
-            raise ValueError(
-                "Conversation not found or you do not have permission to access it."
-            )
+        message_id = result.lastrowid
 
-        # Retrieve messages.
+    return int(message_id)
+
+
+# =========================================================
+# 3. GET CONVERSATION HISTORY
+# =========================================================
+
+def get_conversation_history(
+    conversation_id,
+    user_id
+):
+    """
+    Retrieve all messages from a conversation.
+
+    Returns messages in chronological order.
+    Only the conversation owner can retrieve its messages.
+    """
+
+    query = text("""
+        SELECT
+            m.message_id,
+            m.role,
+            m.message_content AS content,
+            m.generated_sql,
+            m.created_at AS timestamp
+        FROM messages AS m
+        INNER JOIN conversations AS c
+            ON m.conversation_id = c.conversation_id
+        WHERE c.conversation_id = :conversation_id
+          AND c.user_id = :user_id
+        ORDER BY m.created_at ASC, m.message_id ASC
+    """)
+
+    with engine.connect() as connection:
+
         result = connection.execute(
-            text("""
-                SELECT
-                    message_id,
-                    role,
-                    message_content,
-                    generated_sql,
-                    created_at
-                FROM messages
-                WHERE conversation_id = :conversation_id
-                ORDER BY created_at ASC, message_id ASC
-            """),
+            query,
             {
-                "conversation_id": conversation_id
+                "conversation_id": conversation_id,
+                "user_id": user_id
             }
         )
 
-        messages = [
-            {
-                "message_id": row.message_id,
-                "role": row.role,
-                "content": row.message_content,
-                "generated_sql": row.generated_sql,
-                "timestamp": row.created_at
-            }
-            for row in result
+        return [
+            dict(row)
+            for row in result.mappings().all()
         ]
 
-    return messages
 
+# =========================================================
+# 4. GET USER CONVERSATIONS
+# =========================================================
 
-def clear_conversation(conversation_id, user_id):
+def get_user_conversations(
+    user_id,
+    dataset_id
+):
     """
-    Delete a conversation from MySQL.
+    Retrieve conversations belonging to a user and dataset.
 
-    Its messages are automatically deleted because the
-    messages table uses ON DELETE CASCADE.
+    Most recently updated conversations appear first.
     """
 
-    if not isinstance(conversation_id, int) or conversation_id <= 0:
-        raise ValueError("Invalid conversation ID.")
+    query = text("""
+        SELECT
+            conversation_id,
+            title,
+            created_at,
+            updated_at
+        FROM conversations
+        WHERE user_id = :user_id
+          AND dataset_id = :dataset_id
+        ORDER BY updated_at DESC, created_at DESC
+    """)
 
-    if not isinstance(user_id, int) or user_id <= 0:
-        raise ValueError("Invalid user ID.")
+    with engine.connect() as connection:
+
+        result = connection.execute(
+            query,
+            {
+                "user_id": user_id,
+                "dataset_id": dataset_id
+            }
+        )
+
+        return [
+            dict(row)
+            for row in result.mappings().all()
+        ]
+
+
+# =========================================================
+# 5. RENAME CONVERSATION
+# =========================================================
+
+def rename_conversation(
+    conversation_id,
+    user_id,
+    new_title
+):
+    """
+    Rename an existing conversation.
+
+    Validates the title and verifies conversation ownership.
+    Updates the updated_at timestamp.
+    """
+
+    if not isinstance(new_title, str):
+        raise ValueError(
+            "Conversation title must be text."
+        )
+
+    new_title = new_title.strip()
+
+    if not new_title:
+        raise ValueError(
+            "Conversation title cannot be empty."
+        )
+
+    if len(new_title) > 255:
+        raise ValueError(
+            "Conversation title cannot exceed 255 characters."
+        )
+
+    query = text("""
+        UPDATE conversations
+        SET
+            title = :title,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE conversation_id = :conversation_id
+          AND user_id = :user_id
+    """)
 
     with engine.begin() as connection:
 
         result = connection.execute(
-            text("""
-                DELETE FROM conversations
-                WHERE conversation_id = :conversation_id
-                  AND user_id = :user_id
-            """),
+            query,
+            {
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "title": new_title
+            }
+        )
+
+        if result.rowcount == 0:
+            raise ValueError(
+                "Conversation not found or you do not have permission "
+                "to rename it."
+            )
+
+    return {
+        "success": True,
+        "message": "Conversation renamed successfully."
+    }
+
+
+# =========================================================
+# 6. DELETE CONVERSATION
+# =========================================================
+
+def clear_conversation(
+    conversation_id,
+    user_id
+):
+    """
+    Delete a conversation belonging to a user.
+
+    Associated messages are expected to be deleted through
+    the database's ON DELETE CASCADE foreign-key constraint.
+    """
+
+    query = text("""
+        DELETE FROM conversations
+        WHERE conversation_id = :conversation_id
+          AND user_id = :user_id
+    """)
+
+    with engine.begin() as connection:
+
+        result = connection.execute(
+            query,
             {
                 "conversation_id": conversation_id,
                 "user_id": user_id
@@ -255,7 +352,11 @@ def clear_conversation(conversation_id, user_id):
 
         if result.rowcount == 0:
             raise ValueError(
-                "Conversation not found or you do not have permission to delete it."
+                "Conversation not found or you do not have permission "
+                "to delete it."
             )
 
-    return True
+    return {
+        "success": True,
+        "message": "Conversation deleted successfully."
+    }

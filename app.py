@@ -1,6 +1,7 @@
 
 import csv
 import io
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -14,7 +15,12 @@ from backend.dataset_deletion import delete_dataset
 from backend.dataset_analysis import analyze_dataset
 
 from backend.chatbot.data_analyst import analyze_dataset_question
-from backend.chatbot.conversation_manager import get_conversation_history
+from backend.chatbot.conversation_manager import (
+    get_conversation_history,
+    get_user_conversations,
+    rename_conversation,
+    clear_conversation
+)
 
 
 # =========================================================
@@ -66,7 +72,6 @@ def format_upload_date(upload_date):
 
     try:
         upload_date = pd.to_datetime(upload_date)
-
         return upload_date.strftime("%d %B %Y, %I:%M %p")
 
     except (ValueError, TypeError):
@@ -442,15 +447,11 @@ elif page == "Upload Dataset":
 
         try:
 
-            # FILE SIZE VALIDATION
-
             if file_size_mb > MAX_FILE_SIZE_MB:
                 raise ValueError(
                     f"File size exceeds the maximum limit "
                     f"of {MAX_FILE_SIZE_MB} MB."
                 )
-
-            # FILE FORMAT VALIDATION
 
             if file_extension not in SUPPORTED_EXTENSIONS:
                 raise ValueError(
@@ -458,23 +459,16 @@ elif page == "Upload Dataset":
                     "Please upload a CSV or XLSX file."
                 )
 
-            # LOAD DATASET
-
             df = load_dataset(
                 uploaded_file,
                 file_extension
             )
-
-            # DATASET VALIDATION
 
             validate_dataset(df)
 
             st.success("Dataset loaded and validated successfully!")
 
             st.divider()
-
-            # DATASET SUMMARY
-
             st.subheader("Dataset Overview")
 
             col1, col2, col3, col4 = st.columns(4)
@@ -494,8 +488,6 @@ elif page == "Upload Dataset":
                     int(df.duplicated().sum())
                 )
 
-            # DATASET PREVIEW
-
             st.divider()
             st.subheader("Dataset Preview")
 
@@ -511,14 +503,9 @@ elif page == "Upload Dataset":
                 use_container_width=True
             )
 
-            # DATA QUALITY
-
             display_dataset_quality(df)
 
             st.divider()
-
-            # SAVE DATASET TO MYSQL
-
             st.subheader("Save Dataset")
 
             st.info(
@@ -628,10 +615,7 @@ elif page == "My Datasets":
         )
 
         st.divider()
-
         st.subheader("Your Stored Datasets")
-
-        # DISPLAY DATASET METADATA
 
         for dataset in datasets:
 
@@ -685,8 +669,6 @@ elif page == "My Datasets":
                         "**SQL Table:**",
                         dataset["table_name"]
                     )
-
-        # SELECT DATASET
 
         st.divider()
         st.subheader("Preview Dataset")
@@ -749,8 +731,6 @@ elif page == "My Datasets":
                 )
 
                 print(f"Dataset preview error: {error}")
-
-        # DELETE DATASET
 
         st.divider()
         st.subheader("Delete Dataset")
@@ -839,59 +819,358 @@ elif page == "AI Data Analyst":
 
     st.write(f"**Selected dataset:** {selected_dataset['dataset_name']}")
 
-    # Keep one active conversation per selected dataset in this session.
-    # Changing the dataset starts a fresh conversation.
-    previous_dataset_id = st.session_state.get("ai_active_dataset_id")
+    # -----------------------------------------------------
+    # CONVERSATION SESSION STATE
+    # -----------------------------------------------------
+
+    previous_dataset_id = st.session_state.get(
+        "ai_active_dataset_id"
+    )
 
     if previous_dataset_id != selected_dataset_id:
+
         st.session_state["ai_active_dataset_id"] = selected_dataset_id
         st.session_state["ai_active_conversation_id"] = None
+
+        st.session_state.pop("ai_conversation_selector", None)
+        st.session_state.pop("confirm_conversation_deletion", None)
 
     if "ai_active_conversation_id" not in st.session_state:
         st.session_state["ai_active_conversation_id"] = None
 
-    conversation_id = st.session_state["ai_active_conversation_id"]
+    # -----------------------------------------------------
+    # DISPLAY FLASH MESSAGES
+    # -----------------------------------------------------
+
+    for message_key in [
+        "conversation_rename_message",
+        "conversation_delete_message"
+    ]:
+
+        if message_key in st.session_state:
+
+            st.success(st.session_state.pop(message_key))
+
+    # -----------------------------------------------------
+    # LOAD CONVERSATIONS FOR SELECTED DATASET
+    # -----------------------------------------------------
+
+    try:
+
+        conversations = get_user_conversations(
+            user_id=CURRENT_USER_ID,
+            dataset_id=selected_dataset_id
+        )
+
+    except Exception as error:
+
+        st.error("Unable to retrieve your previous conversations.")
+        st.exception(error)
+        st.stop()
+
+    conversation_lookup = {
+        int(conversation["conversation_id"]): conversation
+        for conversation in conversations
+    }
+
+    available_conversation_ids = list(conversation_lookup.keys())
+
+    active_conversation_id = st.session_state.get(
+        "ai_active_conversation_id"
+    )
+
+    # Check that the active conversation belongs to this dataset.
+    if active_conversation_id not in available_conversation_ids:
+
+        active_conversation_id = None
+
+        st.session_state["ai_active_conversation_id"] = None
+
+    # -----------------------------------------------------
+    # CONVERSATION HISTORY CONTROLS
+    # -----------------------------------------------------
+
+    st.divider()
+    st.subheader("Conversation History")
+
+    col1, col2 = st.columns([1, 3])
+
+    with col1:
+
+        if st.button(
+            "＋ New Chat",
+            type="primary",
+            use_container_width=True,
+            key="new_chat_button"
+        ):
+
+            st.session_state["ai_active_conversation_id"] = None
+            st.session_state.pop("ai_conversation_selector", None)
+
+            st.rerun()
+
+    with col2:
+
+        if conversations:
+
+            selector_options = [None] + available_conversation_ids
+
+            selected_conversation_id = st.selectbox(
+                "Open a previous conversation",
+                options=selector_options,
+                index=(
+                    selector_options.index(active_conversation_id)
+                    if active_conversation_id in selector_options
+                    else 0
+                ),
+                format_func=lambda conversation_id: (
+                    "Start a new conversation"
+                    if conversation_id is None
+                    else (
+                        conversation_lookup[conversation_id]["title"]
+                        or f"Conversation {conversation_id}"
+                    )
+                ),
+                key="ai_conversation_selector"
+            )
+
+            if selected_conversation_id != active_conversation_id:
+
+                st.session_state["ai_active_conversation_id"] = (
+                    selected_conversation_id
+                )
+
+                st.rerun()
+
+        else:
+
+            st.info(
+                "No previous conversations for this dataset. "
+                "Ask your first question below to start a conversation."
+            )
+
+    # -----------------------------------------------------
+    # RENAME AND DELETE CONVERSATION
+    # -----------------------------------------------------
+
+    conversation_id = st.session_state.get(
+        "ai_active_conversation_id"
+    )
+
+    if conversation_id is not None:
+
+        active_conversation = conversation_lookup.get(
+            int(conversation_id)
+        )
+
+        if active_conversation:
+
+            st.divider()
+            st.subheader("Manage Conversation")
+
+            current_title = active_conversation["title"] or (
+                f"Conversation {conversation_id}"
+            )
+
+            # RENAME CONVERSATION
+
+            with st.expander("✏️ Rename Conversation"):
+
+                with st.form(
+                    key=f"rename_conversation_form_{conversation_id}"
+                ):
+
+                    new_title = st.text_input(
+                        "Conversation title",
+                        value=current_title,
+                        max_chars=255
+                    )
+
+                    rename_submitted = st.form_submit_button(
+                        "Save New Title",
+                        type="primary"
+                    )
+
+                    if rename_submitted:
+
+                        try:
+
+                            rename_conversation(
+                                conversation_id=int(conversation_id),
+                                user_id=CURRENT_USER_ID,
+                                new_title=new_title
+                            )
+
+                            st.session_state["conversation_rename_message"] = (
+                                "Conversation renamed successfully."
+                            )
+
+                            st.rerun()
+
+                        except ValueError as error:
+
+                            st.error(str(error))
+
+                        except Exception as error:
+
+                            st.error(
+                                "Unable to rename this conversation."
+                            )
+
+                            st.exception(error)
+
+                            print(
+                                f"Conversation rename error: {error}"
+                            )
+
+            # DELETE CONVERSATION
+
+            with st.expander("🗑️ Delete Conversation"):
+
+                st.warning(
+                    "Deleting this conversation permanently removes "
+                    "its saved messages. This action cannot be undone."
+                )
+
+                confirm_conversation_delete = st.checkbox(
+                    "I understand and want to delete this conversation.",
+                    key="confirm_conversation_deletion"
+                )
+
+                if st.button(
+                    "Delete Conversation",
+                    type="secondary",
+                    disabled=not confirm_conversation_delete,
+                    key=f"delete_conversation_button_{conversation_id}"
+                ):
+
+                    try:
+
+                        clear_conversation(
+                            conversation_id=int(conversation_id),
+                            user_id=CURRENT_USER_ID
+                        )
+
+                        st.session_state["ai_active_conversation_id"] = None
+
+                        st.session_state.pop(
+                            "ai_conversation_selector",
+                            None
+                        )
+
+                        st.session_state.pop(
+                            "confirm_conversation_deletion",
+                            None
+                        )
+
+                        st.session_state["conversation_delete_message"] = (
+                            "Conversation deleted successfully."
+                        )
+
+                        st.rerun()
+
+                    except ValueError as error:
+
+                        st.error(str(error))
+
+                    except Exception as error:
+
+                        st.error(
+                            "Unable to delete this conversation."
+                        )
+
+                        st.exception(error)
+
+                        print(
+                            f"Conversation deletion error: {error}"
+                        )
+
+    # -----------------------------------------------------
+    # ACTIVE CONVERSATION
+    # -----------------------------------------------------
+
+    conversation_id = st.session_state.get(
+        "ai_active_conversation_id"
+    )
+
+    if conversation_id is None:
+
+        st.caption("New conversation")
+
+    else:
+
+        active_conversation = conversation_lookup.get(
+            int(conversation_id)
+        )
+
+        if active_conversation:
+
+            st.caption(
+                f"Current conversation: {active_conversation['title']}"
+            )
 
     st.divider()
     st.subheader("Chat with your dataset")
 
-    # Restore messages from MySQL when an active conversation exists.
+    # -----------------------------------------------------
+    # RESTORE MESSAGES FROM MYSQL
+    # -----------------------------------------------------
+
     if conversation_id is not None:
+
         try:
+
             conversation_history = get_conversation_history(
                 conversation_id=int(conversation_id),
                 user_id=CURRENT_USER_ID
             )
 
             for message in conversation_history:
+
                 with st.chat_message(message["role"]):
+
                     st.markdown(message["content"])
 
                     generated_sql = message.get("generated_sql")
+
                     if generated_sql:
+
                         with st.expander("View generated SQL"):
                             st.code(generated_sql, language="sql")
 
         except Exception as error:
+
             st.error(
                 "Unable to load this conversation. "
                 "Start a new conversation and try again."
             )
+
+            st.exception(error)
+
             print(f"Conversation history error: {error}")
+
             st.session_state["ai_active_conversation_id"] = None
             st.stop()
+
+    # -----------------------------------------------------
+    # USER QUESTION
+    # -----------------------------------------------------
 
     user_question = st.chat_input(
         "Ask a question about your dataset..."
     )
 
     if user_question:
+
         with st.chat_message("user"):
             st.markdown(user_question)
 
         try:
+
             with st.chat_message("assistant"):
+
                 with st.spinner("Analyzing your question..."):
+
                     response = analyze_dataset_question(
                         dataset_id=selected_dataset_id,
                         user_id=CURRENT_USER_ID,
@@ -899,17 +1178,21 @@ elif page == "AI Data Analyst":
                         conversation_id=conversation_id
                     )
 
-                # Store the returned ID so follow-up questions use
-                # the same conversation in this browser session.
-                returned_conversation_id = response.get("conversation_id")
+                returned_conversation_id = response.get(
+                    "conversation_id"
+                )
+
                 if returned_conversation_id is not None:
+
                     st.session_state["ai_active_conversation_id"] = int(
                         returned_conversation_id
                     )
 
                 answer = response.get("answer")
+
                 if answer:
                     st.markdown(answer)
+
                 else:
                     st.warning(
                         response.get(
@@ -918,29 +1201,39 @@ elif page == "AI Data Analyst":
                         )
                     )
 
+                # Display generated SQL.
                 generated_sql = response.get("sql")
+
                 if generated_sql:
+
                     with st.expander("View generated SQL"):
                         st.code(generated_sql, language="sql")
 
+                # Display query results.
                 query_results = response.get("results")
+
                 if isinstance(query_results, dict):
+
                     result_columns = query_results.get("columns", [])
                     result_rows = query_results.get("rows", [])
 
                     if result_columns:
+
                         results_df = pd.DataFrame(
                             result_rows,
                             columns=result_columns
                         )
 
                         st.subheader("Query Results")
+
                         st.dataframe(
                             results_df,
                             use_container_width=True,
                             hide_index=True
                         )
+
                     elif query_results.get("success") is False:
+
                         st.warning(
                             query_results.get(
                                 "message",
@@ -949,22 +1242,31 @@ elif page == "AI Data Analyst":
                         )
 
                 if response.get("success") is False and not answer:
+
                     st.info(
                         "You can rephrase your question and try again."
                     )
 
+                # Refresh to update the conversation selector.
+                st.rerun()
+
         except Exception as error:
+
             st.error(
-                "An error occurred while analyzing your question. "
-                "Please check the backend and database connection."
+                "AI Data Analyst encountered an error."
             )
-            print(f"AI Data Analyst error: {error}")
+
+            st.exception(error)
+
+            print("AI Data Analyst error:")
+            traceback.print_exc()
 
     st.caption(
         "Conversation messages and generated SQL are saved in MySQL. "
         "Query result tables are displayed when generated; they are not "
         "currently stored for restoration after a page refresh."
     )
+
 
 # =========================================================
 # 8. ANALYTICS PAGE
@@ -998,8 +1300,6 @@ elif page == "Analytics":
 
         try:
 
-            # RUN COMPLETE DATASET ANALYSIS
-
             result = analyze_dataset(
                 dataset_id=selected_dataset["dataset_id"],
                 user_id=CURRENT_USER_ID
@@ -1008,9 +1308,7 @@ elif page == "Analytics":
             overview = result["overview"]
             columns = result["columns"]
 
-            # -------------------------------------------------
-            # 1. DATASET OVERVIEW
-            # -------------------------------------------------
+            # DATASET OVERVIEW
 
             st.divider()
             st.subheader("Dataset Overview")
@@ -1072,9 +1370,7 @@ elif page == "Analytics":
                     f"Actual rows: {overview['actual_rows']:,}"
                 )
 
-            # -------------------------------------------------
-            # 2. COLUMN QUALITY
-            # -------------------------------------------------
+            # COLUMN QUALITY
 
             st.divider()
             st.subheader("Column Quality Analysis")
@@ -1095,9 +1391,7 @@ elif page == "Analytics":
                 hide_index=True
             )
 
-            # -------------------------------------------------
-            # 3. NUMERICAL ANALYSIS
-            # -------------------------------------------------
+            # NUMERICAL ANALYSIS
 
             st.divider()
             st.subheader("Numerical Data Analysis")
@@ -1140,9 +1434,7 @@ elif page == "Analytics":
                     "No numerical columns found in this dataset."
                 )
 
-            # -------------------------------------------------
-            # 4. CATEGORICAL ANALYSIS
-            # -------------------------------------------------
+            # CATEGORICAL ANALYSIS
 
             st.divider()
             st.subheader("Categorical Data Analysis")
