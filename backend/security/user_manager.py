@@ -5,38 +5,61 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from backend.db_connection import engine
 from backend.security.password_manager import (
     hash_password,
-    verify_password
+    verify_password,
+    validate_password
 )
 
 
 def register_user(username, email, password):
     """
     Register a new user in the database.
+
+    Returns:
+        (True, success_message) if registration succeeds.
+        (False, error_message) if registration fails.
     """
 
-    # Validate input
-    if not all(isinstance(value, str) for value in [username, email, password]):
+    # Validate input types
+    if not all(
+        isinstance(value, str)
+        for value in (username, email, password)
+    ):
         return False, "All fields must contain text."
 
     username = username.strip()
     email = email.strip().lower()
 
+    # Validate required fields
     if not username or not email or not password:
         return False, "All fields are required."
 
+    # Validate username
     if len(username) > 100:
         return False, "Username cannot exceed 100 characters."
 
-    if len(email) > 255 or "@" not in email:
+    # Basic email validation
+    if (
+        len(email) > 255
+        or email.count("@") != 1
+        or " " in email
+        or "." not in email.split("@")[-1]
+    ):
         return False, "Please enter a valid email address."
 
-    # Hash password before storing it
+    # Validate password strength
+    is_valid, message = validate_password(password)
+
+    if not is_valid:
+        return False, message
+
+    # Hash password
     try:
         password_hash = hash_password(password)
+
     except ValueError as error:
         return False, str(error)
 
-    # Store user in database
+    # Insert user into database
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -63,6 +86,13 @@ def register_user(username, email, password):
 def get_user_by_email(email):
     """
     Retrieve a user by email address.
+
+    Returns:
+        User dictionary if found.
+        None if the user does not exist.
+
+    Raises:
+        SQLAlchemyError if a database error occurs.
     """
 
     if not isinstance(email, str) or not email.strip():
@@ -84,18 +114,17 @@ def get_user_by_email(email):
             return dict(user) if user else None
 
     except SQLAlchemyError:
-        return None
+        raise
 
 
 def change_user_password(user_id, current_password, new_password):
     """
     Change the password of an existing user.
 
-    The current password must be verified before the new password
-    is stored.
+    The current password must be verified before updating.
 
     Returns:
-        (True, success_message) if the password is changed.
+        (True, success_message) if the password changes.
         (False, error_message) if the operation fails.
     """
 
@@ -107,27 +136,42 @@ def change_user_password(user_id, current_password, new_password):
     ):
         return False, "Invalid user account."
 
-    # Validate password inputs
-    if not isinstance(current_password, str) or not isinstance(new_password, str):
+    # Validate password input types
+    if (
+        not isinstance(current_password, str)
+        or not isinstance(new_password, str)
+    ):
         return False, "Password fields must contain text."
 
+    # Validate required fields
     if not current_password or not new_password:
         return False, "All password fields are required."
 
+    # Prevent reuse of current password
     if current_password == new_password:
-        return False, "Your new password must be different from your current password."
+        return False, (
+            "Your new password must be different "
+            "from your current password."
+        )
 
-    # Generate the new password hash
+    # Validate new password strength
+    is_valid, message = validate_password(new_password)
+
+    if not is_valid:
+        return False, message
+
+    # Hash new password
     try:
         new_password_hash = hash_password(new_password)
+
     except ValueError as error:
         return False, str(error)
 
-    # Verify the current password and update the account
+    # Verify current password and update database
     try:
         with engine.begin() as connection:
 
-            # Lock the account row while changing its password.
+            # Lock user account during password change
             result = connection.execute(
                 text("""
                     SELECT password_hash
@@ -150,7 +194,7 @@ def change_user_password(user_id, current_password, new_password):
             ):
                 return False, "Current password is incorrect."
 
-            # Update password hash
+            # Update password
             connection.execute(
                 text("""
                     UPDATE users

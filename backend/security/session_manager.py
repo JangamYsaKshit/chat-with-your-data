@@ -5,7 +5,16 @@ from backend.security.authentication import authenticate_user
 
 
 def initialize_session():
-    """Initialize authentication-related session state."""
+    """
+    Initialize authentication state.
+
+    If a logout was requested during the previous run,
+    clear the user's application and authentication state
+    before any widgets are created.
+    """
+
+    if st.session_state.pop("clear_user_session_on_next_run", False):
+        clear_user_session_data(clear_auth_forms=True)
 
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
@@ -16,24 +25,17 @@ def initialize_session():
 
 def clear_user_session_data(clear_auth_forms=False):
     """
-    Clear user-specific application data.
+    Clear user-specific application state.
 
-    Args:
-        clear_auth_forms:
-            If True, also clear login and registration form values.
-            Use True during logout.
-            Use False during login to avoid modifying active login widgets.
+    Authentication form fields are cleared when logging out.
     """
 
-    # Dataset page data
     keys_to_clear = [
         "selected_dataset",
         "dataset_preview_limit",
         "confirm_dataset_deletion",
         "dataset_delete_message",
         "dataset_uploader",
-
-        # AI Data Analyst page data
         "ai_query_cache",
         "ai_selected_dataset",
         "ai_active_dataset_id",
@@ -42,12 +44,11 @@ def clear_user_session_data(clear_auth_forms=False):
         "confirm_conversation_deletion",
         "conversation_rename_message",
         "conversation_delete_message",
-
-        # Analytics page data
         "analytics_selected_dataset",
+        "password_change_success",
+        "reset_password_form",
     ]
 
-    # Authentication form data is cleared only during logout.
     if clear_auth_forms:
         keys_to_clear.extend([
             "login_email",
@@ -56,9 +57,11 @@ def clear_user_session_data(clear_auth_forms=False):
             "registration_email",
             "registration_password",
             "registration_password_confirm",
+            "change_current_password",
+            "change_new_password",
+            "change_confirm_new_password",
         ])
 
-    # Remove stored session values.
     for key in keys_to_clear:
         st.session_state.pop(key, None)
 
@@ -74,14 +77,12 @@ def clear_user_session_data(clear_auth_forms=False):
 
 
 def login_user(email, password):
-    """Authenticate a user and store safe user details in session state."""
+    """Authenticate a user and initialize their session."""
 
     success, result = authenticate_user(email, password)
 
     if success:
-
-        # Clear previous application data without touching
-        # the currently active login form widgets.
+        # Remove application data from any previous session.
         clear_user_session_data(clear_auth_forms=False)
 
         st.session_state["authenticated"] = True
@@ -93,17 +94,22 @@ def login_user(email, password):
 
 
 def logout_user():
-    """Log out the current user and clear user-specific session data."""
+    """
+    Log out the current user.
 
-    # Clear application data and authentication form values.
-    clear_user_session_data(clear_auth_forms=True)
+    Defer widget-state cleanup until the next rerun because
+    Streamlit does not allow deleting widget state after
+    the corresponding widgets have been instantiated.
+    """
 
     st.session_state["authenticated"] = False
     st.session_state["current_user"] = None
 
+    st.session_state["clear_user_session_on_next_run"] = True
+
 
 def is_authenticated():
-    """Check whether a user is authenticated."""
+    """Check whether a valid authenticated user exists."""
 
     return (
         st.session_state.get("authenticated", False)
@@ -112,7 +118,7 @@ def is_authenticated():
 
 
 def get_current_user():
-    """Return the authenticated user's safe details."""
+    """Return the authenticated user without exposing password data."""
 
     if not is_authenticated():
         return None

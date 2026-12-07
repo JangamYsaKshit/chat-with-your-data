@@ -1,4 +1,6 @@
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from backend.security.password_manager import verify_password
 from backend.security.user_manager import get_user_by_email
 
@@ -20,26 +22,33 @@ def authenticate_user(email, password):
     if not email or not password:
         return False, "Email and password are required."
 
-    # Retrieve user account
-    user = get_user_by_email(email)
+    try:
+        # Retrieve user account
+        user = get_user_by_email(email)
 
-    if user is None:
-        return False, "Invalid email or password."
+        if user is None:
+            return False, "Invalid email or password."
 
-    # Verify submitted password
-    password_is_valid = verify_password(
-        password,
-        user["password_hash"]
-    )
+        # Verify submitted password
+        password_is_valid = verify_password(
+            password,
+            user["password_hash"]
+        )
 
-    if not password_is_valid:
-        return False, "Invalid email or password."
+        if not password_is_valid:
+            return False, "Invalid email or password."
 
-    # Return safe user details without the password hash
-    authenticated_user = {
-        "user_id": user["user_id"],
-        "username": user["username"],
-        "email": user["email"]
-    }
+        # Return safe user details without password hash
+        authenticated_user = {
+            "user_id": user["user_id"],
+            "username": user["username"],
+            "email": user["email"]
+        }
 
-    return True, authenticated_user
+        return True, authenticated_user
+
+    except SQLAlchemyError:
+        return False, (
+            "Unable to connect to the database. "
+            "Please try again."
+        )

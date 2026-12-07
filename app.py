@@ -1,4 +1,3 @@
-
 import csv
 import io
 import traceback
@@ -51,6 +50,8 @@ SUPPORTED_EXTENSIONS = [".csv", ".xlsx"]
 # 1A. AUTHENTICATION AND USER SESSION
 # =========================================================
 
+# Initialize authentication and clean up any deferred logout state
+# before creating Streamlit widgets.
 initialize_session()
 
 # Clear password-change form fields on the rerun after a successful update.
@@ -154,7 +155,6 @@ if not current_user or not current_user.get("user_id"):
     st.stop()
 
 CURRENT_USER_ID = int(current_user["user_id"])
-
 
 
 # =========================================================

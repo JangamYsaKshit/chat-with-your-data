@@ -1,3 +1,6 @@
+
+import re
+
 from argon2 import PasswordHasher
 from argon2.exceptions import (
     VerifyMismatchError,
@@ -8,6 +11,43 @@ from argon2.exceptions import (
 
 # Create Argon2 password hasher
 password_hasher = PasswordHasher()
+
+
+def validate_password(password):
+    """
+    Validate password strength.
+
+    Requirements:
+    - Minimum 8 characters
+    - Maximum 128 characters
+    - At least one uppercase letter
+    - At least one lowercase letter
+    - At least one number
+    - At least one special character
+    """
+
+    if not isinstance(password, str):
+        return False, "Password must contain text."
+
+    if len(password) < 8:
+        return False, "Password must contain at least 8 characters."
+
+    if len(password) > 128:
+        return False, "Password cannot exceed 128 characters."
+
+    if not re.search(r"[A-Z]", password):
+        return False, "Password must contain an uppercase letter."
+
+    if not re.search(r"[a-z]", password):
+        return False, "Password must contain a lowercase letter."
+
+    if not re.search(r"\d", password):
+        return False, "Password must contain a number."
+
+    if not re.search(r"[^A-Za-z0-9]", password):
+        return False, "Password must contain a special character."
+
+    return True, "Password is valid."
 
 
 def hash_password(password):
