@@ -22,6 +22,15 @@ from backend.chatbot.conversation_manager import (
     clear_conversation
 )
 
+from backend.security.user_manager import register_user, change_user_password
+from backend.security.session_manager import (
+    initialize_session,
+    login_user,
+    logout_user,
+    is_authenticated,
+    get_current_user
+)
+
 
 # =========================================================
 # 1. APPLICATION CONFIGURATION
@@ -38,9 +47,114 @@ MAX_ROWS = 100_000
 
 SUPPORTED_EXTENSIONS = [".csv", ".xlsx"]
 
-# DEVELOPMENT ONLY:
-# Replace this with the authenticated user's ID later.
-CURRENT_USER_ID = 1
+# =========================================================
+# 1A. AUTHENTICATION AND USER SESSION
+# =========================================================
+
+initialize_session()
+
+# Clear password-change form fields on the rerun after a successful update.
+if st.session_state.pop("reset_password_form", False):
+    for key in (
+        "change_current_password",
+        "change_new_password",
+        "change_confirm_new_password",
+    ):
+        st.session_state.pop(key, None)
+
+
+def display_authentication_page():
+    """Display login and registration forms for signed-out users."""
+
+    st.title("📊 Chat With Your Data")
+    st.subheader("Welcome")
+    st.write("Sign in to access your datasets and AI Data Analyst.")
+
+    login_tab, register_tab = st.tabs(["Login", "Create Account"])
+
+    with login_tab:
+        with st.form("login_form"):
+            login_email = st.text_input("Email address", key="login_email")
+            login_password = st.text_input(
+                "Password",
+                type="password",
+                key="login_password"
+            )
+            login_submitted = st.form_submit_button(
+                "Login",
+                type="primary",
+                use_container_width=True
+            )
+
+        if login_submitted:
+            success, message = login_user(login_email, login_password)
+
+            if success:
+                st.success(message)
+                st.rerun()
+            else:
+                st.error(message)
+
+    with register_tab:
+        with st.form("registration_form"):
+            registration_username = st.text_input(
+                "Username",
+                max_chars=100,
+                key="registration_username"
+            )
+            registration_email = st.text_input(
+                "Email address",
+                max_chars=255,
+                key="registration_email"
+            )
+            registration_password = st.text_input(
+                "Password",
+                type="password",
+                key="registration_password"
+            )
+            registration_password_confirm = st.text_input(
+                "Confirm password",
+                type="password",
+                key="registration_password_confirm"
+            )
+            registration_submitted = st.form_submit_button(
+                "Create Account",
+                type="primary",
+                use_container_width=True
+            )
+
+        if registration_submitted:
+            if registration_password != registration_password_confirm:
+                st.error("The passwords do not match.")
+            else:
+                success, message = register_user(
+                    registration_username,
+                    registration_email,
+                    registration_password
+                )
+
+                if success:
+                    st.success(
+                        "Your account has been created. "
+                        "Please use the Login tab to sign in."
+                    )
+                else:
+                    st.error(message)
+
+
+if not is_authenticated():
+    display_authentication_page()
+    st.stop()
+
+current_user = get_current_user()
+
+if not current_user or not current_user.get("user_id"):
+    logout_user()
+    st.error("Your session is invalid. Please sign in again.")
+    st.stop()
+
+CURRENT_USER_ID = int(current_user["user_id"])
+
 
 
 # =========================================================
@@ -334,232 +448,69 @@ def display_dataset_quality(df):
 
 
 # =========================================================
-# 3. CHART GENERATION AND RESULT CACHE
-# =========================================================
-
-def create_fallback_visualization(results_df):
-    """
-    Create a fallback bar chart from query results.
-
-    Uses the first categorical column and first numerical
-    column. Returns a Plotly figure or None.
-    """
-
-    if results_df is None or results_df.empty:
-        return None
-
-    if len(results_df.columns) < 2:
-        return None
-
-    try:
-
-        import plotly.express as px
-
-        chart_df = results_df.copy()
-
-        numeric_columns = []
-        categorical_columns = []
-
-        for column in chart_df.columns:
-
-            converted = pd.to_numeric(
-                chart_df[column],
-                errors="coerce"
-            )
-
-            non_null_mask = chart_df[column].notna()
-
-            if (
-                non_null_mask.any()
-                and converted[non_null_mask].notna().all()
-            ):
-                chart_df[column] = converted
-                numeric_columns.append(column)
-
-            else:
-                categorical_columns.append(column)
-
-        if not numeric_columns or not categorical_columns:
-            return None
-
-        category_column = categorical_columns[0]
-        value_column = numeric_columns[0]
-
-        chart_df = chart_df.dropna(
-            subset=[
-                category_column,
-                value_column
-            ]
-        )
-
-        if chart_df.empty:
-            return None
-
-        chart_df[category_column] = (
-            chart_df[category_column]
-            .astype(str)
-            .replace({
-                "None": "Uncategorized",
-                "nan": "Uncategorized"
-            })
-        )
-
-        figure = px.bar(
-            chart_df,
-            x=category_column,
-            y=value_column,
-            title=f"{value_column} by {category_column}",
-            labels={
-                category_column: category_column,
-                value_column: value_column
-            },
-            text=value_column
-        )
-
-        figure.update_traces(
-            texttemplate="%{text:,.2f}",
-            textposition="outside"
-        )
-
-        figure.update_layout(
-            xaxis_title=category_column,
-            yaxis_title=value_column,
-            xaxis_tickangle=-30,
-            uniformtext_minsize=8,
-            uniformtext_mode="hide"
-        )
-
-        return figure
-
-    except Exception as error:
-
-        print(f"Fallback visualization error: {error}")
-
-        return None
-
-
-def save_query_results(conversation_id, query_results):
-    """
-    Save query results in Streamlit session state.
-
-    Results are stored as columns and rows rather than
-    storing a Plotly figure. This allows the figure to be
-    recreated whenever Streamlit reruns the application.
-    """
-
-    if conversation_id is None:
-        return
-
-    if not isinstance(query_results, dict):
-        return
-
-    columns = query_results.get("columns", [])
-    rows = query_results.get("rows", [])
-
-    if not columns:
-        return
-
-    if "ai_query_cache" not in st.session_state:
-        st.session_state["ai_query_cache"] = {}
-
-    cache_key = (
-        CURRENT_USER_ID,
-        int(conversation_id)
-    )
-
-    st.session_state["ai_query_cache"][cache_key] = {
-        "columns": columns,
-        "rows": rows
-    }
-
-
-def get_cached_query_results(conversation_id):
-    """Retrieve cached query results for a conversation."""
-
-    if conversation_id is None:
-        return None
-
-    cache = st.session_state.get(
-        "ai_query_cache",
-        {}
-    )
-
-    cache_key = (
-        CURRENT_USER_ID,
-        int(conversation_id)
-    )
-
-    return cache.get(cache_key)
-
-
-def display_query_results_and_chart(query_results):
-    """
-    Display query results and recreate their chart.
-
-    This function is used both immediately after a new
-    question and when restoring a conversation.
-    """
-
-    if not isinstance(query_results, dict):
-        return
-
-    columns = query_results.get("columns", [])
-    rows = query_results.get("rows", [])
-
-    if not columns:
-        return
-
-    try:
-
-        results_df = pd.DataFrame(
-            rows,
-            columns=columns
-        )
-
-        if results_df.empty:
-            return
-
-        st.subheader("Query Results")
-
-        st.dataframe(
-            results_df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        figure = create_fallback_visualization(
-            results_df
-        )
-
-        if figure is not None:
-
-            st.divider()
-            st.subheader("Data Visualization")
-
-            st.caption(
-                "Automatically generated from query results."
-            )
-
-            st.plotly_chart(
-                figure,
-                use_container_width=True
-            )
-
-    except Exception as error:
-
-        st.error(
-            "Unable to display query results or visualization."
-        )
-
-        print(f"Query result display error: {error}")
-
-
-# =========================================================
-# 4. SIDEBAR NAVIGATION
+# 3. SIDEBAR NAVIGATION
 # =========================================================
 
 st.sidebar.title("📊 Chat With Your Data")
 st.sidebar.caption("AI Data Analyst")
+st.sidebar.caption(f"Signed in as **{current_user['username']}**")
+
+with st.sidebar.expander("🔐 Change Password"):
+    with st.form("change_password_form"):
+        current_password = st.text_input(
+            "Current password",
+            type="password",
+            key="change_current_password"
+        )
+        new_password = st.text_input(
+            "New password",
+            type="password",
+            key="change_new_password"
+        )
+        confirm_new_password = st.text_input(
+            "Confirm new password",
+            type="password",
+            key="change_confirm_new_password"
+        )
+        change_password_submitted = st.form_submit_button(
+            "Update Password",
+            use_container_width=True
+        )
+
+    if change_password_submitted:
+        if not current_password or not new_password or not confirm_new_password:
+            st.sidebar.error("Please complete all password fields.")
+        elif new_password != confirm_new_password:
+            st.sidebar.error("The new passwords do not match.")
+        elif current_password == new_password:
+            st.sidebar.error("Your new password must be different from your current password.")
+        else:
+            try:
+                success, message = change_user_password(
+                    user_id=CURRENT_USER_ID,
+                    current_password=current_password,
+                    new_password=new_password
+                )
+
+                if success:
+                    st.session_state["reset_password_form"] = True
+                    st.session_state["password_change_success"] = message
+                    st.rerun()
+                else:
+                    st.sidebar.error(message)
+
+            except Exception as error:
+                st.sidebar.error("Unable to update your password. Please try again.")
+                print(f"Password change error: {error}")
+
+if "password_change_success" in st.session_state:
+    st.sidebar.success(st.session_state.pop("password_change_success"))
+
+if st.sidebar.button("Logout", use_container_width=True):
+    logout_user()
+    st.rerun()
+
+st.sidebar.divider()
 
 page = st.sidebar.radio(
     "Navigation",
@@ -580,7 +531,7 @@ st.sidebar.info(
 
 
 # =========================================================
-# 5. HOME PAGE
+# 4. HOME PAGE
 # =========================================================
 
 if page == "Home":
@@ -636,7 +587,7 @@ if page == "Home":
 
 
 # =========================================================
-# 6. UPLOAD DATASET PAGE
+# 5. UPLOAD DATASET PAGE
 # =========================================================
 
 elif page == "Upload Dataset":
@@ -810,7 +761,7 @@ elif page == "Upload Dataset":
 
 
 # =========================================================
-# 7. MY DATASETS PAGE
+# 6. MY DATASETS PAGE
 # =========================================================
 
 elif page == "My Datasets":
@@ -1003,7 +954,7 @@ elif page == "My Datasets":
 
 
 # =========================================================
-# 8. AI DATA ANALYST PAGE
+# 7. AI DATA ANALYST PAGE
 # =========================================================
 
 elif page == "AI Data Analyst":
@@ -1059,9 +1010,6 @@ elif page == "AI Data Analyst":
     if "ai_active_conversation_id" not in st.session_state:
         st.session_state["ai_active_conversation_id"] = None
 
-    if "ai_query_cache" not in st.session_state:
-        st.session_state["ai_query_cache"] = {}
-
     # -----------------------------------------------------
     # DISPLAY FLASH MESSAGES
     # -----------------------------------------------------
@@ -1103,6 +1051,7 @@ elif page == "AI Data Analyst":
         "ai_active_conversation_id"
     )
 
+    # Check that the active conversation belongs to this dataset.
     if active_conversation_id not in available_conversation_ids:
 
         active_conversation_id = None
@@ -1204,6 +1153,8 @@ elif page == "AI Data Analyst":
                 f"Conversation {conversation_id}"
             )
 
+            # RENAME CONVERSATION
+
             with st.expander("✏️ Rename Conversation"):
 
                 with st.form(
@@ -1253,6 +1204,8 @@ elif page == "AI Data Analyst":
                                 f"Conversation rename error: {error}"
                             )
 
+            # DELETE CONVERSATION
+
             with st.expander("🗑️ Delete Conversation"):
 
                 st.warning(
@@ -1288,17 +1241,6 @@ elif page == "AI Data Analyst":
 
                         st.session_state.pop(
                             "confirm_conversation_deletion",
-                            None
-                        )
-
-                        # Remove cached results for deleted conversation.
-                        cache_key = (
-                            CURRENT_USER_ID,
-                            int(conversation_id)
-                        )
-
-                        st.session_state["ai_query_cache"].pop(
-                            cache_key,
                             None
                         )
 
@@ -1361,8 +1303,7 @@ elif page == "AI Data Analyst":
 
             conversation_history = get_conversation_history(
                 conversation_id=int(conversation_id),
-                user_id=CURRENT_USER_ID,
-                dataset_id=selected_dataset_id
+                user_id=CURRENT_USER_ID
             )
 
             for message in conversation_history:
@@ -1377,17 +1318,6 @@ elif page == "AI Data Analyst":
 
                         with st.expander("View generated SQL"):
                             st.code(generated_sql, language="sql")
-
-            # Restore the latest cached query result and chart.
-            cached_results = get_cached_query_results(
-                conversation_id
-            )
-
-            if cached_results is not None:
-
-                display_query_results_and_chart(
-                    cached_results
-                )
 
         except Exception as error:
 
@@ -1443,6 +1373,10 @@ elif page == "AI Data Analyst":
                         returned_conversation_id
                     )
 
+                    # IMPORTANT:
+                    # Remove the old selectbox state.
+                    # The next rerun will initialize it using
+                    # the newly active conversation ID.
                     st.session_state.pop(
                         "ai_conversation_selector",
                         None
@@ -1461,10 +1395,28 @@ elif page == "AI Data Analyst":
                         )
                     )
 
-                # -----------------------------------------
-                # DISPLAY GENERATED SQL
-                # -----------------------------------------
+                # Display the Plotly visualization returned by the backend.
+                visualization = response.get("visualization")
+                chart_displayed = False
 
+                if isinstance(visualization, dict):
+                    chart_figure = visualization.get("figure")
+                    chart_type = visualization.get("chart_type")
+
+                    if chart_figure is not None:
+                        st.divider()
+                        st.subheader("Data Visualization")
+
+                        if chart_type:
+                            st.caption(f"Chart type: {str(chart_type).title()}")
+
+                        st.plotly_chart(
+                            chart_figure,
+                            use_container_width=True
+                        )
+                        chart_displayed = True
+
+                # Display generated SQL.
                 generated_sql = response.get("sql")
 
                 if generated_sql:
@@ -1472,38 +1424,103 @@ elif page == "AI Data Analyst":
                     with st.expander("View generated SQL"):
                         st.code(generated_sql, language="sql")
 
-                # -----------------------------------------
-                # SAVE AND DISPLAY QUERY RESULTS
-                # -----------------------------------------
-
+                # Display query results.
                 query_results = response.get("results")
 
-                active_result_conversation_id = (
-                    returned_conversation_id
-                    if returned_conversation_id is not None
-                    else conversation_id
-                )
+                if isinstance(query_results, dict):
 
-                if query_results:
+                    result_columns = query_results.get("columns", [])
+                    result_rows = query_results.get("rows", [])
 
-                    save_query_results(
-                        active_result_conversation_id,
-                        query_results
-                    )
+                    if result_columns:
 
-                    display_query_results_and_chart(
-                        query_results
-                    )
+                        results_df = pd.DataFrame(
+                            result_rows,
+                            columns=result_columns
+                        )
 
-                # -----------------------------------------
-                # ERROR HANDLING
-                # -----------------------------------------
+                        st.subheader("Query Results")
+
+                        st.dataframe(
+                            results_df,
+                            use_container_width=True,
+                            hide_index=True
+                        )
+
+                        # Fallback chart: build a bar chart directly from the
+                        # returned query table if the backend did not provide one.
+                        # This ensures grouped numeric results can still be visualized.
+                        if not chart_displayed and len(results_df.columns) >= 2:
+                            try:
+                                import plotly.express as px
+
+                                numeric_columns = []
+                                categorical_columns = []
+
+                                for column in results_df.columns:
+                                    converted = pd.to_numeric(
+                                        results_df[column],
+                                        errors="coerce"
+                                    )
+
+                                    if converted.notna().any():
+                                        results_df[column] = converted
+                                        numeric_columns.append(column)
+                                    else:
+                                        categorical_columns.append(column)
+
+                                if numeric_columns and categorical_columns:
+                                    x_column = categorical_columns[0]
+                                    y_column = numeric_columns[0]
+
+                                    chart_df = results_df.dropna(
+                                        subset=[x_column, y_column]
+                                    )
+
+                                    if not chart_df.empty:
+                                        chart_figure = px.bar(
+                                            chart_df,
+                                            x=x_column,
+                                            y=y_column,
+                                            title=f"{y_column} by {x_column}",
+                                            text_auto=True
+                                        )
+                                        chart_figure.update_layout(
+                                            xaxis_title=str(x_column),
+                                            yaxis_title=str(y_column),
+                                            template="plotly_white"
+                                        )
+
+                                        st.divider()
+                                        st.subheader("Data Visualization")
+                                        st.caption("Chart type: Bar")
+                                        st.plotly_chart(
+                                            chart_figure,
+                                            use_container_width=True
+                                        )
+
+                            except Exception as chart_error:
+                                st.warning(
+                                    f"A chart could not be created for these results: {chart_error}"
+                                )
+
+                    elif query_results.get("success") is False:
+
+                        st.warning(
+                            query_results.get(
+                                "message",
+                                "The query did not return results."
+                            )
+                        )
 
                 if response.get("success") is False and not answer:
 
                     st.info(
                         "You can rephrase your question and try again."
                     )
+
+                # Refresh to update the conversation selector.
+                st.rerun()
 
         except Exception as error:
 
@@ -1518,13 +1535,13 @@ elif page == "AI Data Analyst":
 
     st.caption(
         "Conversation messages and generated SQL are saved in MySQL. "
-        "Query results and charts are cached for the current session. "
-        "They are not yet permanently stored in MySQL."
+        "Query result tables are displayed when generated; they are not "
+        "currently stored for restoration after a page refresh."
     )
 
 
 # =========================================================
-# 9. ANALYTICS PAGE
+# 8. ANALYTICS PAGE
 # =========================================================
 
 elif page == "Analytics":

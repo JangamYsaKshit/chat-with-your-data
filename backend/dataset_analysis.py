@@ -30,7 +30,12 @@ NUMERIC_DATA_TYPES = (
 def quote_column_name(column_name):
     """Safely quote a column name for MySQL."""
 
-    if not isinstance(column_name, str) or not column_name:
+    if (
+        not isinstance(column_name, str)
+        or not column_name
+        or len(column_name) > 64
+        or "\x00" in column_name
+    ):
         raise ValueError("Invalid column name.")
 
     escaped_name = column_name.replace("`", "``")
@@ -66,11 +71,19 @@ def is_numeric_column(data_type):
 def analyze_dataset(dataset_id, user_id):
 
     # Validate dataset ID
-    if not isinstance(dataset_id, int) or dataset_id <= 0:
+    if (
+        not isinstance(dataset_id, int)
+        or isinstance(dataset_id, bool)
+        or dataset_id <= 0
+    ):
         raise ValueError("A valid dataset_id is required.")
 
     # Validate user ID
-    if not isinstance(user_id, int) or user_id <= 0:
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or user_id <= 0
+    ):
         raise ValueError("A valid user_id is required.")
 
     # Verify dataset ownership
@@ -117,130 +130,125 @@ def analyze_dataset(dataset_id, user_id):
         f"SELECT COUNT(*) AS actual_rows FROM `{table_name}`"
     )
 
+    column_analysis = []
+
+    # Reuse one database connection for all analysis queries.
     with engine.connect() as connection:
 
         actual_rows = connection.execute(
             row_query
         ).scalar_one()
 
-    stored_rows = int(dataset["total_rows"] or 0)
+        # ======================================
+        # B. Analyze every column
+        # ======================================
 
-    # ======================================
-    # B. Analyze every column
-    # ======================================
+        for column in quoted_columns:
 
-    column_analysis = []
+            column_name = column["column_name"]
+            quoted_name = column["quoted_name"]
+            data_type = column["data_type"]
 
-    for column in quoted_columns:
-
-        column_name = column["column_name"]
-        quoted_name = column["quoted_name"]
-        data_type = column["data_type"]
-
-        # Missing and unique values
-        profile_query = text(f"""
-            SELECT
-                COUNT(*) AS total_rows,
-                COUNT({quoted_name}) AS non_null_values,
-                COUNT(DISTINCT {quoted_name}) AS unique_values
-            FROM `{table_name}`
-        """)
-
-        with engine.connect() as connection:
+            # Missing and unique values
+            profile_query = text(f"""
+                SELECT
+                    COUNT(*) AS total_rows,
+                    COUNT({quoted_name}) AS non_null_values,
+                    COUNT(DISTINCT {quoted_name}) AS unique_values
+                FROM `{table_name}`
+            """)
 
             profile = connection.execute(
                 profile_query
             ).mappings().one()
 
-        total_rows = int(profile["total_rows"])
-        non_null_values = int(profile["non_null_values"])
-        unique_values = int(profile["unique_values"])
+            total_rows = int(profile["total_rows"])
+            non_null_values = int(profile["non_null_values"])
+            unique_values = int(profile["unique_values"])
 
-        missing_values = total_rows - non_null_values
+            missing_values = total_rows - non_null_values
 
-        missing_percentage = (
-            (missing_values / total_rows) * 100
-            if total_rows > 0 else 0
-        )
+            missing_percentage = (
+                (missing_values / total_rows) * 100
+                if total_rows > 0 else 0
+            )
 
-        # Column profile
-        column_result = {
-            "column_name": column_name,
-            "data_type": data_type,
-            "total_rows": total_rows,
-            "non_null_values": non_null_values,
-            "missing_values": missing_values,
-            "missing_percentage": round(missing_percentage, 2),
-            "unique_values": unique_values
-        }
+            # Column profile
+            column_result = {
+                "column_name": column_name,
+                "data_type": data_type,
+                "total_rows": total_rows,
+                "non_null_values": non_null_values,
+                "missing_values": missing_values,
+                "missing_percentage": round(missing_percentage, 2),
+                "unique_values": unique_values
+            }
 
-        # ==================================
-        # C. Numerical statistics
-        # ==================================
+            # ==================================
+            # C. Numerical statistics
+            # ==================================
 
-        if is_numeric_column(data_type):
+            if is_numeric_column(data_type):
 
-            numeric_query = text(f"""
-                SELECT
-                    MIN({quoted_name}) AS minimum,
-                    MAX({quoted_name}) AS maximum,
-                    AVG({quoted_name}) AS mean,
-                    STDDEV_POP({quoted_name}) AS standard_deviation
-                FROM `{table_name}`
-            """)
-
-            with engine.connect() as connection:
+                numeric_query = text(f"""
+                    SELECT
+                        MIN({quoted_name}) AS minimum,
+                        MAX({quoted_name}) AS maximum,
+                        AVG({quoted_name}) AS mean,
+                        STDDEV_POP({quoted_name}) AS standard_deviation
+                    FROM `{table_name}`
+                """)
 
                 numeric_result = connection.execute(
                     numeric_query
                 ).mappings().one()
 
-            column_result["numerical_statistics"] = {
-                "minimum": numeric_result["minimum"],
-                "maximum": numeric_result["maximum"],
-                "mean": numeric_result["mean"],
-                "standard_deviation": numeric_result[
-                    "standard_deviation"
-                ]
-            }
+                column_result["numerical_statistics"] = {
+                    "minimum": numeric_result["minimum"],
+                    "maximum": numeric_result["maximum"],
+                    "mean": numeric_result["mean"],
+                    "standard_deviation": numeric_result[
+                        "standard_deviation"
+                    ]
+                }
 
-        # ==================================
-        # D. Categorical value distribution
-        # ==================================
+            # ==================================
+            # D. Categorical value distribution
+            # ==================================
 
-        else:
+            else:
 
-            category_query = text(f"""
-                SELECT
-                    {quoted_name} AS category,
-                    COUNT(*) AS value_count
-                FROM `{table_name}`
-                WHERE {quoted_name} IS NOT NULL
-                GROUP BY {quoted_name}
-                ORDER BY value_count DESC
-                LIMIT :category_limit
-            """)
-
-            with engine.connect() as connection:
+                category_query = text(f"""
+                    SELECT
+                        {quoted_name} AS category,
+                        COUNT(*) AS value_count
+                    FROM `{table_name}`
+                    WHERE {quoted_name} IS NOT NULL
+                    GROUP BY {quoted_name}
+                    ORDER BY value_count DESC
+                    LIMIT :category_limit
+                """)
 
                 category_results = connection.execute(
                     category_query,
                     {"category_limit": TOP_CATEGORIES_LIMIT}
                 ).mappings().all()
 
-            column_result["top_values"] = [
-                {
-                    "value": row["category"],
-                    "count": int(row["value_count"])
-                }
-                for row in category_results
-            ]
+                column_result["top_values"] = [
+                    {
+                        "value": row["category"],
+                        "count": int(row["value_count"])
+                    }
+                    for row in category_results
+                ]
 
-        column_analysis.append(column_result)
+            column_analysis.append(column_result)
 
     # ======================================
     # 4. Return complete analysis
     # ======================================
+
+    stored_rows = int(dataset["total_rows"] or 0)
 
     return {
         "dataset_id": dataset["dataset_id"],

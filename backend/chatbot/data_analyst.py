@@ -89,7 +89,7 @@ def analyze_dataset_question(
 
     user_question = user_question.strip()
 
-    # 2. Retrieve dataset schema.
+    # 2. Retrieve dataset schema and verify ownership.
     schema = get_dataset_schema(dataset_id, user_id)
 
     # 3. Create conversation if necessary.
@@ -181,9 +181,13 @@ def analyze_dataset_question(
 
         return _failure_response(message, conversation_id)
 
-    # 9. Execute SQL.
+    # 9. Execute SQL with independent ownership verification.
     try:
-        query_result = execute_query(validated_query)
+        query_result = execute_query(
+            validated_query=validated_query,
+            dataset_id=dataset_id,
+            user_id=user_id
+        )
 
     except (ValueError, RuntimeError) as error:
         logger.warning("Query execution failed: %s", error)

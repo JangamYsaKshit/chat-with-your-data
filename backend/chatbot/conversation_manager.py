@@ -113,19 +113,28 @@ def add_message(
         raise ValueError("Generated SQL must be text or null.")
 
     check_query = text("""
-        SELECT conversation_id
-        FROM conversations
-        WHERE conversation_id = :conversation_id
-          AND user_id = :user_id
-          AND dataset_id = :dataset_id
+        SELECT c.conversation_id
+        FROM conversations AS c
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
+        WHERE c.conversation_id = :conversation_id
+          AND c.user_id = :user_id
+          AND c.dataset_id = :dataset_id
+          AND d.user_id = :user_id
     """)
 
     insert_query = text("""
         INSERT INTO messages (
-            conversation_id, role, message_content, generated_sql
+            conversation_id,
+            role,
+            message_content,
+            generated_sql
         )
         VALUES (
-            :conversation_id, :role, :message_content, :generated_sql
+            :conversation_id,
+            :role,
+            :message_content,
+            :generated_sql
         )
     """)
 
@@ -204,18 +213,24 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
         FROM messages AS m
         INNER JOIN conversations AS c
             ON m.conversation_id = c.conversation_id
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
         WHERE c.conversation_id = :conversation_id
           AND c.user_id = :user_id
           AND c.dataset_id = :dataset_id
+          AND d.user_id = :user_id
         ORDER BY m.created_at ASC, m.message_id ASC
     """)
 
     check_query = text("""
-        SELECT conversation_id
-        FROM conversations
-        WHERE conversation_id = :conversation_id
-          AND user_id = :user_id
-          AND dataset_id = :dataset_id
+        SELECT c.conversation_id
+        FROM conversations AS c
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
+        WHERE c.conversation_id = :conversation_id
+          AND c.user_id = :user_id
+          AND c.dataset_id = :dataset_id
+          AND d.user_id = :user_id
     """)
 
     parameters = {
@@ -261,14 +276,17 @@ def get_user_conversations(user_id, dataset_id):
 
     query = text("""
         SELECT
-            conversation_id,
-            title,
-            created_at,
-            updated_at
-        FROM conversations
-        WHERE user_id = :user_id
-          AND dataset_id = :dataset_id
-        ORDER BY updated_at DESC, created_at DESC
+            c.conversation_id,
+            c.title,
+            c.created_at,
+            c.updated_at
+        FROM conversations AS c
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
+        WHERE c.user_id = :user_id
+          AND c.dataset_id = :dataset_id
+          AND d.user_id = :user_id
+        ORDER BY c.updated_at DESC, c.created_at DESC
     """)
 
     try:
@@ -308,11 +326,14 @@ def rename_conversation(conversation_id, user_id, new_title):
         raise ValueError("Conversation title cannot exceed 255 characters.")
 
     query = text("""
-        UPDATE conversations
-        SET title = :title,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE conversation_id = :conversation_id
-          AND user_id = :user_id
+        UPDATE conversations AS c
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
+        SET c.title = :title,
+            c.updated_at = CURRENT_TIMESTAMP
+        WHERE c.conversation_id = :conversation_id
+          AND c.user_id = :user_id
+          AND d.user_id = :user_id
     """)
 
     try:
@@ -353,9 +374,13 @@ def clear_conversation(conversation_id, user_id):
     _validate_id(user_id, "user ID")
 
     query = text("""
-        DELETE FROM conversations
-        WHERE conversation_id = :conversation_id
-          AND user_id = :user_id
+        DELETE c
+        FROM conversations AS c
+        INNER JOIN datasets AS d
+            ON c.dataset_id = d.dataset_id
+        WHERE c.conversation_id = :conversation_id
+          AND c.user_id = :user_id
+          AND d.user_id = :user_id
     """)
 
     try:
