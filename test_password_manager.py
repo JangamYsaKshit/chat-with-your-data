@@ -20,6 +20,6 @@ print(
 
 # Test incorrect password
 print(
-    "Incorrect Password:",
+    "Incorrect Password:"
     verify_password("WrongPassword123!", hashed_password)
 )
