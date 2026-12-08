@@ -1,5 +1,5 @@
 
-import streamlit as 
+import streamlit as st
 
 from frontend.auth_component import auth_component
 
