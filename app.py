@@ -1,6 +1,7 @@
 import csv
 import io
 import traceback
+import hashlib
 from collections import Counter
 from pathlib import Path
 
@@ -445,6 +446,125 @@ def display_dataset_quality(df):
             "Completely empty columns: "
             + ", ".join(map(str, empty_columns))
         )
+
+
+def display_query_results(query_results, show_chart=True, chart_key=None):
+    """Display saved or newly generated query results and a suitable fallback chart."""
+
+    if not isinstance(query_results, dict):
+        return
+
+    if query_results.get("success") is False:
+        message = query_results.get("message")
+        if message:
+            st.warning(message)
+        return
+
+    result_columns = query_results.get("columns") or []
+    result_rows = query_results.get("rows") or []
+
+    if not result_columns or not result_rows:
+        return
+
+    try:
+        if isinstance(result_rows[0], dict):
+            results_df = pd.DataFrame(result_rows)
+            results_df = results_df.reindex(columns=result_columns)
+        else:
+            results_df = pd.DataFrame(result_rows, columns=result_columns)
+
+        if results_df.empty:
+            return
+
+        st.subheader("Query Results")
+        st.dataframe(
+            results_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # A chart can be created from a single numeric column by using the
+        # result-row position as the X-axis (for example, top-10 values).
+        if not show_chart or len(results_df.columns) < 1:
+            return
+
+        import plotly.express as px
+
+        chart_df = results_df.copy()
+        numeric_columns = []
+
+        for column in chart_df.columns:
+            converted = pd.to_numeric(chart_df[column], errors="coerce")
+            if converted.notna().any():
+                chart_df[column] = converted
+                numeric_columns.append(column)
+
+        categorical_columns = [
+            column for column in chart_df.columns
+            if column not in numeric_columns
+        ]
+
+        figure = None
+
+        # Typical grouped result: category + numeric measure.
+        if categorical_columns and numeric_columns:
+            x_column = categorical_columns[0]
+            y_column = numeric_columns[0]
+            plot_df = chart_df.dropna(subset=[x_column, y_column])
+
+            if not plot_df.empty:
+                figure = px.bar(
+                    plot_df,
+                    x=x_column,
+                    y=y_column,
+                    title=f"{y_column} by {x_column}",
+                    text_auto=True
+                )
+
+        # Aggregate result with one row and multiple numeric metrics.
+        elif len(chart_df) == 1 and len(numeric_columns) >= 2:
+            metric_df = chart_df[numeric_columns].iloc[0].reset_index()
+            metric_df.columns = ["Metric", "Value"]
+            figure = px.bar(
+                metric_df,
+                x="Metric",
+                y="Value",
+                title="Summary of Query Results",
+                text_auto=True
+            )
+
+        # Multiple numeric rows: use the first numeric measure by row.
+        elif len(numeric_columns) >= 1 and len(chart_df) > 1:
+            y_column = numeric_columns[0]
+            plot_df = chart_df[[y_column]].copy()
+            plot_df[y_column] = pd.to_numeric(
+                plot_df[y_column], errors="coerce"
+            )
+            plot_df = plot_df.dropna(subset=[y_column]).reset_index(drop=True)
+            if not plot_df.empty:
+                plot_df.insert(0, "Rank", range(1, len(plot_df) + 1))
+                figure = px.bar(
+                    plot_df,
+                    x="Rank",
+                    y=y_column,
+                    title=f"{y_column} by Rank",
+                    text_auto=True
+                )
+                figure.update_xaxes(title="Rank")
+
+        if figure is not None:
+            figure.update_layout(template="plotly_white")
+            st.divider()
+            st.subheader("Data Visualization")
+            st.plotly_chart(
+                figure,
+                use_container_width=True,
+                key=chart_key or "query_results_chart"
+            )
+
+    except Exception as error:
+        st.warning(f"Query results were loaded, but a chart could not be created: {error}")
+
 
 
 # =========================================================
@@ -1303,10 +1423,11 @@ elif page == "AI Data Analyst":
 
             conversation_history = get_conversation_history(
                 conversation_id=int(conversation_id),
-                user_id=CURRENT_USER_ID
+                user_id=CURRENT_USER_ID,
+                dataset_id=selected_dataset_id
             )
 
-            for message in conversation_history:
+            for message_index, message in enumerate(conversation_history):
 
                 with st.chat_message(message["role"]):
 
@@ -1315,9 +1436,19 @@ elif page == "AI Data Analyst":
                     generated_sql = message.get("generated_sql")
 
                     if generated_sql:
-
                         with st.expander("View generated SQL"):
                             st.code(generated_sql, language="sql")
+
+                    # Restore persisted query tables and charts when a
+                    # conversation is reopened or the page is rerun.
+                    saved_query_results = message.get("query_results")
+                    if saved_query_results:
+                        display_query_results(
+                            saved_query_results,
+                            chart_key=(
+                                f"history_chart_{conversation_id}_{message_index}"
+                            )
+                        )
 
         except Exception as error:
 
@@ -1410,9 +1541,17 @@ elif page == "AI Data Analyst":
                         if chart_type:
                             st.caption(f"Chart type: {str(chart_type).title()}")
 
+                        question_key = hashlib.sha256(
+                            user_question.encode("utf-8")
+                        ).hexdigest()[:12]
                         st.plotly_chart(
                             chart_figure,
-                            use_container_width=True
+                            use_container_width=True,
+                            key=(
+                                f"live_chart_{selected_dataset_id}_"
+                                f"{returned_conversation_id or 'new'}_"
+                                f"{question_key}"
+                            )
                         )
                         chart_displayed = True
 
@@ -1424,94 +1563,14 @@ elif page == "AI Data Analyst":
                     with st.expander("View generated SQL"):
                         st.code(generated_sql, language="sql")
 
-                # Display query results.
+                # Display query results using the same renderer used for
+                # restored conversation history.
                 query_results = response.get("results")
-
                 if isinstance(query_results, dict):
-
-                    result_columns = query_results.get("columns", [])
-                    result_rows = query_results.get("rows", [])
-
-                    if result_columns:
-
-                        results_df = pd.DataFrame(
-                            result_rows,
-                            columns=result_columns
-                        )
-
-                        st.subheader("Query Results")
-
-                        st.dataframe(
-                            results_df,
-                            use_container_width=True,
-                            hide_index=True
-                        )
-
-                        # Fallback chart: build a bar chart directly from the
-                        # returned query table if the backend did not provide one.
-                        # This ensures grouped numeric results can still be visualized.
-                        if not chart_displayed and len(results_df.columns) >= 2:
-                            try:
-                                import plotly.express as px
-
-                                numeric_columns = []
-                                categorical_columns = []
-
-                                for column in results_df.columns:
-                                    converted = pd.to_numeric(
-                                        results_df[column],
-                                        errors="coerce"
-                                    )
-
-                                    if converted.notna().any():
-                                        results_df[column] = converted
-                                        numeric_columns.append(column)
-                                    else:
-                                        categorical_columns.append(column)
-
-                                if numeric_columns and categorical_columns:
-                                    x_column = categorical_columns[0]
-                                    y_column = numeric_columns[0]
-
-                                    chart_df = results_df.dropna(
-                                        subset=[x_column, y_column]
-                                    )
-
-                                    if not chart_df.empty:
-                                        chart_figure = px.bar(
-                                            chart_df,
-                                            x=x_column,
-                                            y=y_column,
-                                            title=f"{y_column} by {x_column}",
-                                            text_auto=True
-                                        )
-                                        chart_figure.update_layout(
-                                            xaxis_title=str(x_column),
-                                            yaxis_title=str(y_column),
-                                            template="plotly_white"
-                                        )
-
-                                        st.divider()
-                                        st.subheader("Data Visualization")
-                                        st.caption("Chart type: Bar")
-                                        st.plotly_chart(
-                                            chart_figure,
-                                            use_container_width=True
-                                        )
-
-                            except Exception as chart_error:
-                                st.warning(
-                                    f"A chart could not be created for these results: {chart_error}"
-                                )
-
-                    elif query_results.get("success") is False:
-
-                        st.warning(
-                            query_results.get(
-                                "message",
-                                "The query did not return results."
-                            )
-                        )
+                    display_query_results(
+                        query_results,
+                        show_chart=not chart_displayed
+                    )
 
                 if response.get("success") is False and not answer:
 
@@ -1534,9 +1593,9 @@ elif page == "AI Data Analyst":
             traceback.print_exc()
 
     st.caption(
-        "Conversation messages and generated SQL are saved in MySQL. "
-        "Query result tables are displayed when generated; they are not "
-        "currently stored for restoration after a page refresh."
+        "Conversation messages, generated SQL, and query results are saved "
+        "in MySQL. Previous query tables and charts are restored when you "
+        "reopen a conversation."
     )
 
 

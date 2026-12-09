@@ -1,5 +1,8 @@
 
+import json
 import logging
+from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,6 +23,36 @@ def _database_error(message, error):
     raise RuntimeError(
         "A database operation failed. Please try again."
     ) from error
+
+
+def _json_safe(value):
+    """Convert query results into JSON-serializable values."""
+
+    if isinstance(value, Decimal):
+        return float(value)
+
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+
+    if isinstance(value, dict):
+        return {
+            str(key): _json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+
+    if isinstance(value, float):
+        import math
+        return value if math.isfinite(value) else None
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+
+    raise ValueError(
+        f"Unsupported query result value: {type(value).__name__}"
+    )
 
 
 # =========================================================
@@ -96,7 +129,8 @@ def add_message(
     dataset_id,
     role,
     content,
-    generated_sql=None
+    generated_sql=None,
+    query_results=None
 ):
 
     _validate_id(conversation_id, "conversation ID")
@@ -111,6 +145,18 @@ def add_message(
 
     if generated_sql is not None and not isinstance(generated_sql, str):
         raise ValueError("Generated SQL must be text or null.")
+
+    serialized_results = None
+
+    if query_results is not None:
+        if not isinstance(query_results, dict):
+            raise ValueError("Query results must be a dictionary or null.")
+
+        serialized_results = json.dumps(
+            _json_safe(query_results),
+            ensure_ascii=False,
+            allow_nan=False
+        )
 
     check_query = text("""
         SELECT c.conversation_id
@@ -128,13 +174,15 @@ def add_message(
             conversation_id,
             role,
             message_content,
-            generated_sql
+            generated_sql,
+            query_results
         )
         VALUES (
             :conversation_id,
             :role,
             :message_content,
-            :generated_sql
+            :generated_sql,
+            :query_results
         )
     """)
 
@@ -170,7 +218,8 @@ def add_message(
                     "conversation_id": conversation_id,
                     "role": role,
                     "message_content": content.strip(),
-                    "generated_sql": generated_sql
+                    "generated_sql": generated_sql,
+                    "query_results": serialized_results
                 }
             )
 
@@ -209,6 +258,7 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
             m.role,
             m.message_content AS content,
             m.generated_sql,
+            m.query_results,
             m.created_at AS timestamp
         FROM messages AS m
         INNER JOIN conversations AS c
@@ -253,11 +303,26 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
                 )
 
             result = connection.execute(query, parameters)
+            messages = []
 
-            return [
-                dict(row)
-                for row in result.mappings().all()
-            ]
+            for row in result.mappings().all():
+                message = dict(row)
+
+                stored_results = message.get("query_results")
+
+                if isinstance(stored_results, str):
+                    try:
+                        message["query_results"] = json.loads(stored_results)
+                    except json.JSONDecodeError:
+                        logger.exception(
+                            "Invalid stored query results for message %s.",
+                            message.get("message_id")
+                        )
+                        message["query_results"] = None
+
+                messages.append(message)
+
+            return messages
 
     except ValueError:
         raise
