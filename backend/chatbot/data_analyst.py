@@ -12,7 +12,11 @@ from backend.chatbot.result_formatter import (
     format_results_for_ai
 )
 
-from backend.chatbot.response_generator import generate_response
+from backend.chatbot.response_generator import (
+    generate_response,
+    generate_conversational_response
+)
+
 from backend.chatbot.visualization import prepare_visualization
 
 from backend.chatbot.conversation_manager import (
@@ -74,25 +78,132 @@ def _failure_response(message, conversation_id, sql=None):
     }
 
 
-def _is_visualization_request(user_question):
-    """Return True only when the user asks to chart an earlier result.
-
-    A fresh request such as "show revenue by product as a bar chart"
-    must still go through SQL generation. Reusing the previous SQL is
-    reserved for explicit follow-ups referring to an existing result.
+def _is_conversational_message(user_question):
+    """
+    Identify clear basic conversational messages that do not require SQL.
     """
 
-    question = " ".join(str(user_question or "").lower().split())
-
-    previous_result_references = (
-        r"\b(chart|graph|plot|visuali[sz]e)\s+(this|that|these|those|it)\b",
-        r"\b(create|make|draw|show|generate)\s+(a\s+)?(chart|graph|plot)\s+(from|of)\s+(the\s+)?(previous|last|above|earlier)\s+(query\s+)?results?\b",
-        r"\b(turn|convert)\s+(this|that|these|those|it)\s+into\s+(a\s+)?(chart|graph|plot)\b",
-        r"\b(show|display)\s+(the\s+)?(previous|last|above|earlier)\s+results?\s+as\s+(a\s+)?(chart|graph|plot)\b",
-        r"\b(use|based\s+on)\s+(the\s+)?(previous|last|above|earlier)\s+(query\s+)?results?\b.*\b(chart|graph|plot)\b",
+    question = " ".join(
+        user_question.lower().strip().split()
     )
 
-    return any(re.search(pattern, question) for pattern in previous_result_references)
+    patterns = [
+        # Greetings
+        r"^(hi|hello|hey|hiya)[!. ]*$",
+        r"^good morning[!. ]*$",
+        r"^good afternoon[!. ]*$",
+        r"^good evening[!. ]*$",
+
+        # Small talk
+        r"^how are you[?!. ]*$",
+        r"^how are you doing[?!. ]*$",
+        r"^how is it going[?!. ]*$",
+
+        # Gratitude
+        r"^(thanks|thank you|thanks a lot|thank you so much)[!. ]*$",
+
+        # Goodbye
+        r"^(bye|goodbye|see you|see you later|take care)[!. ]*$",
+
+        # Identity
+        r"^who are you[?!. ]*$",
+        r"^what are you[?!. ]*$",
+
+        # Capabilities
+        r"^what can you do[?!. ]*$",
+        r"^what are your capabilities[?!. ]*$",
+        r"^how can you help me[?!. ]*$",
+
+        # Usage help
+        r"^how do i upload (a |my )?dataset[?!. ]*$",
+        r"^how do i upload (a |my )?file[?!. ]*$",
+        r"^how do i use (this|the) (app|application|platform)[?!. ]*$",
+        r"^how do i use the ai data analyst[?!. ]*$",
+        r"^help[!. ]*$"
+    ]
+
+    return any(
+        re.fullmatch(pattern, question)
+        for pattern in patterns
+    )
+
+
+def _handle_conversational_message(
+    conversation_id,
+    user_id,
+    dataset_id,
+    user_question
+):
+    """
+    Generate and save a conversational reply without SQL generation.
+    """
+
+    try:
+        answer = generate_conversational_response(user_question)
+
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError(
+                "The AI returned an empty conversational response."
+            )
+
+        answer = answer.strip()
+
+        _save_assistant_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            dataset_id=dataset_id,
+            content=answer
+        )
+
+        return {
+            "success": True,
+            "message": "Conversational response generated successfully.",
+            "sql": None,
+            "sql_explanation": None,
+            "results": None,
+            "answer": answer,
+            "visualization": None,
+            "conversation_id": conversation_id
+        }
+
+    except Exception:
+        logger.exception(
+            "Conversational response generation failed."
+        )
+
+        message = (
+            "I'm having trouble responding right now. "
+            "Please try again."
+        )
+
+        _save_assistant_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            dataset_id=dataset_id,
+            content=message
+        )
+
+        return _failure_response(message, conversation_id)
+
+
+def _is_visualization_request(user_question):
+    """
+    Identify requests that ask only to visualize previous query results.
+    """
+
+    question = user_question.lower()
+
+    visualization_terms = (
+        "chart",
+        "graph",
+        "plot",
+        "visualization",
+        "visualisation",
+        "visualize",
+        "visualise"
+    )
+
+    return any(term in question for term in visualization_terms)
 
 
 def _get_previous_successful_sql(history):
@@ -296,8 +407,15 @@ def analyze_dataset_question(
     """
     Analyze a user's question about a selected dataset.
 
-    Handles SQL generation, validation, execution, formatting,
-    AI response generation, visualization and conversation persistence.
+    Handles:
+    - Basic conversational interactions
+    - SQL generation
+    - SQL validation
+    - SQL execution
+    - Result formatting
+    - AI response generation
+    - Visualization
+    - Conversation persistence
     """
 
     # 1. Validate user question.
@@ -336,7 +454,17 @@ def analyze_dataset_question(
         content=user_question
     )
 
-    # 6. Handle chart-only follow-up requests separately.
+    # 6. Handle basic conversational messages without SQL.
+    if _is_conversational_message(user_question):
+
+        return _handle_conversational_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            dataset_id=dataset_id,
+            user_question=user_question
+        )
+
+    # 7. Handle chart-only follow-up requests separately.
     if _is_visualization_request(user_question):
 
         return _handle_visualization_request(
@@ -348,7 +476,7 @@ def analyze_dataset_question(
             schema=schema
         )
 
-    # 7. Generate SQL for normal data questions.
+    # 8. Generate SQL for normal data questions.
     try:
 
         sql_result = generate_sql(
@@ -397,7 +525,7 @@ def analyze_dataset_question(
 
         return _failure_response(message, conversation_id)
 
-    # 8. Handle questions for which SQL could not be generated.
+    # 9. Handle questions for which SQL could not be generated.
     if not sql_query:
 
         failure_message = (
@@ -417,7 +545,7 @@ def analyze_dataset_question(
             conversation_id
         )
 
-    # 9. Validate SQL.
+    # 10. Validate SQL.
     try:
 
         validated_query = validate_sql(
@@ -448,7 +576,7 @@ def analyze_dataset_question(
             conversation_id
         )
 
-    # 10. Execute SQL with independent ownership verification.
+    # 11. Execute SQL with independent ownership verification.
     try:
 
         query_result = execute_query(
@@ -504,7 +632,7 @@ def analyze_dataset_question(
             validated_query["sql"]
         )
 
-    # 11. Format query results.
+    # 12. Format query results.
     try:
 
         formatted_result = format_query_results(
@@ -539,7 +667,7 @@ def analyze_dataset_question(
             validated_query["sql"]
         )
 
-    # 12. Prepare visualization.
+    # 13. Prepare visualization.
     visualization = None
 
     try:
@@ -555,7 +683,7 @@ def analyze_dataset_question(
             "Visualization preparation failed."
         )
 
-    # 13. Generate natural-language answer.
+    # 14. Generate natural-language answer.
     try:
 
         ai_answer = generate_response(
@@ -602,7 +730,7 @@ def analyze_dataset_question(
             "conversation_id": conversation_id
         }
 
-    # 14. Save assistant response, SQL and query results.
+    # 15. Save assistant response, SQL and query results.
     add_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -613,7 +741,7 @@ def analyze_dataset_question(
         query_results=formatted_result
     )
 
-    # 15. Return complete response.
+    # 16. Return complete response.
     return {
         "success": True,
         "message": "Analysis completed successfully.",
