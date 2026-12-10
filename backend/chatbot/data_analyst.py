@@ -188,22 +188,42 @@ def _handle_conversational_message(
 
 def _is_visualization_request(user_question):
     """
-    Identify requests that ask only to visualize previous query results.
+    Identify requests that explicitly ask to visualize previous results.
+
+    New chart questions such as:
+        "Create a bar chart showing total sales by product"
+
+    must generate a new SQL query.
+
+    Only requests referring to previous or last query results should
+    reuse previously generated SQL.
     """
 
-    question = user_question.lower()
-
-    visualization_terms = (
-        "chart",
-        "graph",
-        "plot",
-        "visualization",
-        "visualisation",
-        "visualize",
-        "visualise"
+    question = " ".join(
+        str(user_question or "").lower().strip().split()
     )
 
-    return any(term in question for term in visualization_terms)
+    previous_result_patterns = [
+        r"\bprevious\s+(query\s+)?results?\b",
+        r"\bprevious\s+(query|analysis)\b",
+        r"\blast\s+(query|results?|analysis)\b",
+        r"\bprior\s+(query|results?|analysis)\b",
+        r"\bearlier\s+(query|results?|analysis)\b",
+        r"\bfrom\s+the\s+previous\s+results?\b",
+        r"\bfrom\s+my\s+previous\s+results?\b",
+        r"\bfrom\s+the\s+last\s+query\b",
+        r"\busing\s+the\s+previous\s+results?\b",
+        r"\busing\s+the\s+last\s+query\b",
+        r"\bvisuali[sz]e\s+(the\s+)?(previous|last|prior)\s+results?\b",
+        r"\bmake\s+a\s+chart\s+from\s+(the\s+)?(previous|last)\s+results?\b",
+        r"\bcreate\s+a\s+chart\s+from\s+(the\s+)?(previous|last)\s+results?\b",
+        r"\bturn\s+(the\s+)?(previous|last)\s+results?\s+into\s+a\s+chart\b"
+    ]
+
+    return any(
+        re.search(pattern, question)
+        for pattern in previous_result_patterns
+    )
 
 
 def _get_previous_successful_sql(history):
@@ -464,7 +484,8 @@ def analyze_dataset_question(
             user_question=user_question
         )
 
-    # 7. Handle chart-only follow-up requests separately.
+    # 7. Reuse previous SQL only when the user explicitly refers
+    #    to previous or last query results.
     if _is_visualization_request(user_question):
 
         return _handle_visualization_request(
@@ -476,7 +497,7 @@ def analyze_dataset_question(
             schema=schema
         )
 
-    # 8. Generate SQL for normal data questions.
+    # 8. Generate SQL for normal data questions and new chart questions.
     try:
 
         sql_result = generate_sql(
@@ -667,7 +688,7 @@ def analyze_dataset_question(
             validated_query["sql"]
         )
 
-    # 13. Prepare visualization.
+    # 13. Prepare visualization for the newly generated query.
     visualization = None
 
     try:
