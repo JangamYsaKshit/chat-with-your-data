@@ -1,4 +1,3 @@
-
 import logging
 import re
 
@@ -38,16 +37,39 @@ def generate_conversation_title(user_question, max_length=50):
     return title
 
 
+def _get_visualization_metadata(visualization):
+    """
+    Extract JSON-safe metadata from a generated visualization.
+
+    Only the chart type is stored. The Plotly figure itself is
+    regenerated later from the saved query results.
+    """
+
+    if not isinstance(visualization, dict):
+        return None
+
+    chart_type = visualization.get("chart_type")
+
+    if not isinstance(chart_type, str) or not chart_type.strip():
+        return None
+
+    return {
+        "chart_type": chart_type.strip().lower()
+    }
+
+
 def _save_assistant_message(
     conversation_id,
     user_id,
     dataset_id,
     content,
     generated_sql=None,
-    query_results=None
+    query_results=None,
+    visualization_metadata=None
 ):
     """
-    Save an assistant message, including its SQL and query results.
+    Save an assistant message, including its SQL, query results,
+    and optional visualization metadata.
     """
 
     try:
@@ -58,7 +80,8 @@ def _save_assistant_message(
             role="assistant",
             content=content,
             generated_sql=generated_sql,
-            query_results=query_results
+            query_results=query_results,
+            visualization_metadata=visualization_metadata
         )
 
     except Exception:
@@ -396,14 +419,17 @@ def _handle_visualization_request(
         "Here is the chart based on your previous query results."
     )
 
-    # Save the chart response and its underlying query results.
+    # Save the chart response, query results, and chart metadata.
     _save_assistant_message(
         conversation_id,
         user_id,
         dataset_id,
         answer,
         generated_sql=validated_query["sql"],
-        query_results=formatted_result
+        query_results=formatted_result,
+        visualization_metadata=_get_visualization_metadata(
+            visualization
+        )
     )
 
     return {
@@ -704,6 +730,11 @@ def analyze_dataset_question(
             "Visualization preparation failed."
         )
 
+    # Extract chart metadata for conversation persistence.
+    visualization_metadata = _get_visualization_metadata(
+        visualization
+    )
+
     # 14. Generate natural-language answer.
     try:
 
@@ -737,7 +768,8 @@ def analyze_dataset_question(
             dataset_id,
             message,
             generated_sql=validated_query["sql"],
-            query_results=formatted_result
+            query_results=formatted_result,
+            visualization_metadata=visualization_metadata
         )
 
         return {
@@ -751,7 +783,8 @@ def analyze_dataset_question(
             "conversation_id": conversation_id
         }
 
-    # 15. Save assistant response, SQL and query results.
+    # 15. Save assistant response, SQL, query results,
+    #     and visualization metadata.
     add_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -759,7 +792,8 @@ def analyze_dataset_question(
         role="assistant",
         content=ai_answer,
         generated_sql=validated_query["sql"],
-        query_results=formatted_result
+        query_results=formatted_result,
+        visualization_metadata=visualization_metadata
     )
 
     # 16. Return complete response.

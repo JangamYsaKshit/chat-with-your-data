@@ -1,4 +1,3 @@
-
 import json
 import logging
 from datetime import date, datetime
@@ -26,7 +25,7 @@ def _database_error(message, error):
 
 
 def _json_safe(value):
-    """Convert query results into JSON-serializable values."""
+    """Convert values into JSON-serializable values."""
 
     if isinstance(value, Decimal):
         return float(value)
@@ -51,7 +50,7 @@ def _json_safe(value):
         return value
 
     raise ValueError(
-        f"Unsupported query result value: {type(value).__name__}"
+        f"Unsupported value: {type(value).__name__}"
     )
 
 
@@ -130,7 +129,8 @@ def add_message(
     role,
     content,
     generated_sql=None,
-    query_results=None
+    query_results=None,
+    visualization_metadata=None
 ):
 
     _validate_id(conversation_id, "conversation ID")
@@ -149,11 +149,27 @@ def add_message(
     serialized_results = None
 
     if query_results is not None:
+
         if not isinstance(query_results, dict):
             raise ValueError("Query results must be a dictionary or null.")
 
         serialized_results = json.dumps(
             _json_safe(query_results),
+            ensure_ascii=False,
+            allow_nan=False
+        )
+
+    serialized_visualization = None
+
+    if visualization_metadata is not None:
+
+        if not isinstance(visualization_metadata, dict):
+            raise ValueError(
+                "Visualization metadata must be a dictionary or null."
+            )
+
+        serialized_visualization = json.dumps(
+            _json_safe(visualization_metadata),
             ensure_ascii=False,
             allow_nan=False
         )
@@ -175,14 +191,16 @@ def add_message(
             role,
             message_content,
             generated_sql,
-            query_results
+            query_results,
+            visualization_metadata
         )
         VALUES (
             :conversation_id,
             :role,
             :message_content,
             :generated_sql,
-            :query_results
+            :query_results,
+            :visualization_metadata
         )
     """)
 
@@ -219,7 +237,8 @@ def add_message(
                     "role": role,
                     "message_content": content.strip(),
                     "generated_sql": generated_sql,
-                    "query_results": serialized_results
+                    "query_results": serialized_results,
+                    "visualization_metadata": serialized_visualization
                 }
             )
 
@@ -259,6 +278,7 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
             m.message_content AS content,
             m.generated_sql,
             m.query_results,
+            m.visualization_metadata,
             m.created_at AS timestamp
         FROM messages AS m
         INNER JOIN conversations AS c
@@ -306,8 +326,10 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
             messages = []
 
             for row in result.mappings().all():
+
                 message = dict(row)
 
+                # Restore query results.
                 stored_results = message.get("query_results")
 
                 if isinstance(stored_results, str):
@@ -319,6 +341,23 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
                             message.get("message_id")
                         )
                         message["query_results"] = None
+
+                # Restore visualization metadata.
+                stored_visualization = message.get(
+                    "visualization_metadata"
+                )
+
+                if isinstance(stored_visualization, str):
+                    try:
+                        message["visualization_metadata"] = json.loads(
+                            stored_visualization
+                        )
+                    except json.JSONDecodeError:
+                        logger.exception(
+                            "Invalid visualization metadata for message %s.",
+                            message.get("message_id")
+                        )
+                        message["visualization_metadata"] = None
 
                 messages.append(message)
 
@@ -356,6 +395,7 @@ def get_user_conversations(user_id, dataset_id):
 
     try:
         with engine.connect() as connection:
+
             result = connection.execute(
                 query,
                 {"user_id": user_id, "dataset_id": dataset_id}
@@ -403,6 +443,7 @@ def rename_conversation(conversation_id, user_id, new_title):
 
     try:
         with engine.begin() as connection:
+
             result = connection.execute(
                 query,
                 {
@@ -450,6 +491,7 @@ def clear_conversation(conversation_id, user_id):
 
     try:
         with engine.begin() as connection:
+
             result = connection.execute(
                 query,
                 {
