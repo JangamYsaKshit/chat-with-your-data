@@ -26,11 +26,11 @@ from backend.chatbot.conversation_manager import (
 from backend.security.user_manager import register_user, change_user_password
 from backend.security.session_manager import (
     initialize_session,
-    login_user,
     logout_user,
     is_authenticated,
     get_current_user
 )
+from frontend.auth_component import auth_component
 
 
 # =========================================================
@@ -52,8 +52,8 @@ SUPPORTED_EXTENSIONS = [".csv", ".xlsx"]
 # 1A. AUTHENTICATION AND USER SESSION
 # =========================================================
 
-# Initialize authentication and clean up any deferred logout state
-# before creating Streamlit widgets.
+# Restore an existing login from the HTTP-only browser cookie.
+# This must run before the authentication gate and before widgets.
 initialize_session()
 
 # Clear password-change form fields on the rerun after a successful update.
@@ -66,12 +66,89 @@ if st.session_state.pop("reset_password_form", False):
         st.session_state.pop(key, None)
 
 
+def start_auth_request(action, email=None, password=None):
+    """Queue a browser-side authentication request and trigger a rerun."""
+    request_id = int(st.session_state.get("_auth_request_counter", 0)) + 1
+    st.session_state["_auth_request_counter"] = request_id
+    st.session_state["_pending_auth_request"] = {
+        "id": request_id,
+        "action": action,
+        "email": email,
+        "password": password,
+    }
+    st.rerun()
+
+
+# Process queued browser authentication requests before rendering the app.
+# The component sends the request to FastAPI and returns its result to Streamlit.
+pending_auth_request = st.session_state.get("_pending_auth_request")
+
+if pending_auth_request:
+    auth_result = auth_component(
+        action=pending_auth_request["action"],
+        email=pending_auth_request.get("email"),
+        password=pending_auth_request.get("password"),
+        key=f"persistent_auth_{pending_auth_request['id']}",
+    )
+
+    if auth_result is None:
+        st.info(
+            "Signing in..." if pending_auth_request["action"] == "login"
+            else "Signing out..."
+        )
+        st.stop()
+
+    st.session_state.pop("_pending_auth_request", None)
+
+    if not isinstance(auth_result, dict):
+        st.session_state["_auth_error"] = (
+            "The authentication service returned an unexpected response."
+        )
+        st.rerun()
+
+    if not auth_result.get("success"):
+        st.session_state["_auth_error"] = auth_result.get(
+            "message", "Authentication request failed."
+        )
+        st.session_state.pop("login_password", None)
+        st.rerun()
+
+    if pending_auth_request["action"] == "login":
+        user = auth_result.get("user")
+
+        if not isinstance(user, dict) or not user.get("user_id"):
+            st.session_state["_auth_error"] = (
+                "Login succeeded, but the server did not return valid user information."
+            )
+            st.rerun()
+
+        # The FastAPI response has set the HTTP-only cookie in the browser.
+        # Store the user for this Streamlit session as well. On a browser
+        # refresh, initialize_session() restores the user from that cookie.
+        st.session_state["authenticated"] = True
+        st.session_state["current_user"] = user
+        st.session_state.pop("login_email", None)
+        st.session_state.pop("login_password", None)
+        st.rerun()
+
+    elif pending_auth_request["action"] == "logout":
+        # FastAPI has revoked the database session and cleared the browser cookie.
+        st.session_state["authenticated"] = False
+        st.session_state["current_user"] = None
+        st.session_state["clear_user_session_on_next_run"] = True
+        st.rerun()
+
+
 def display_authentication_page():
     """Display login and registration forms for signed-out users."""
 
     st.title("📊 Chat With Your Data")
     st.subheader("Welcome")
     st.write("Sign in to access your datasets and AI Data Analyst.")
+
+    auth_error = st.session_state.pop("_auth_error", None)
+    if auth_error:
+        st.error(auth_error)
 
     login_tab, register_tab = st.tabs(["Login", "Create Account"])
 
@@ -90,13 +167,14 @@ def display_authentication_page():
             )
 
         if login_submitted:
-            success, message = login_user(login_email, login_password)
-
-            if success:
-                st.success(message)
-                st.rerun()
+            if not login_email.strip() or not login_password:
+                st.error("Please enter your email address and password.")
             else:
-                st.error(message)
+                start_auth_request(
+                    action="login",
+                    email=login_email.strip(),
+                    password=login_password,
+                )
 
     with register_tab:
         with st.form("registration_form"):
@@ -667,8 +745,7 @@ if "password_change_success" in st.session_state:
     st.sidebar.success(st.session_state.pop("password_change_success"))
 
 if st.sidebar.button("Logout", use_container_width=True):
-    logout_user()
-    st.rerun()
+    start_auth_request(action="logout")
 
 st.sidebar.divider()
 
