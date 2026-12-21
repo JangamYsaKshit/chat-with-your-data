@@ -2,16 +2,19 @@
 import { Streamlit } from "streamlit-component-lib";
 
 // FastAPI authentication service
-const API_BASE_URL = "http://localhost:8000";
+const API_BASE_URL = "http://127.0.0.1:8000";
 
 // Component container
 const container = document.getElementById("auth-component");
 
 // Prevent duplicate requests
 let isRequestRunning = false;
+let lastRequestSignature = null;
 
 // Display messages safely
 function displayMessage(message, type = "info") {
+    if (!container) return;
+
     container.replaceChildren();
 
     const messageElement = document.createElement("p");
@@ -40,10 +43,15 @@ async function apiRequest(endpoint, method = "GET", body = null) {
         options.body = JSON.stringify(body);
     }
 
-    const response = await fetch(
-        `${API_BASE_URL}${endpoint}`,
-        options
-    );
+    let response;
+
+    try {
+        response = await fetch(`${API_BASE_URL}${endpoint}`, options);
+    } catch (error) {
+        throw new Error(
+            "Cannot connect to the authentication server. Make sure FastAPI is running."
+        );
+    }
 
     const responseData = await response.json().catch(() => ({}));
 
@@ -153,6 +161,20 @@ function handleStreamlitEvent(event) {
         return;
     }
 
+    // Prevent the same command from running again
+    // when Streamlit rerenders the component.
+    const requestSignature = JSON.stringify({
+        action,
+        email: args.email || null,
+        password: args.password || null,
+    });
+
+    if (requestSignature === lastRequestSignature) {
+        return;
+    }
+
+    lastRequestSignature = requestSignature;
+
     switch (action) {
         case "login":
             handleLogin(args.email, args.password);
@@ -168,6 +190,7 @@ function handleStreamlitEvent(event) {
 
         default:
             console.warn("Unknown authentication action:", action);
+            lastRequestSignature = null;
     }
 }
 

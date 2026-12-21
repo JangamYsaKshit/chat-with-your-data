@@ -156,6 +156,38 @@ CREATE TABLE IF NOT EXISTS messages (
 
 
 -- =====================================================
+-- 6. USER_SESSIONS TABLE
+-- Stores persistent authentication sessions
+-- =====================================================
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+
+    session_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+
+    user_id BIGINT NOT NULL,
+
+    token_hash CHAR(64) NOT NULL UNIQUE,
+
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    expires_at DATETIME NOT NULL,
+
+    last_used_at DATETIME,
+
+    revoked_at DATETIME NULL,
+
+    FOREIGN KEY (user_id)
+        REFERENCES users(user_id)
+        ON DELETE CASCADE,
+
+    INDEX idx_user_sessions_user_id (user_id),
+
+    INDEX idx_user_sessions_expires_at (expires_at)
+
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
+-- =====================================================
 -- VERIFY TABLE CREATION
 -- =====================================================
 
