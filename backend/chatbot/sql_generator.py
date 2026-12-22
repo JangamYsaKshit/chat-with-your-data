@@ -9,7 +9,7 @@ from backend.chatbot.prompt_builder import build_sql_prompt
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "openai/gpt-oss-120b"
-MAX_COMPLETION_TOKENS = 1000
+MAX_COMPLETION_TOKENS = 3000
 
 
 def _parse_sql_response(response):
