@@ -1,8 +1,14 @@
+
 import logging
 import re
 
 from backend.chatbot.schema_retriever import get_dataset_schema
-from backend.chatbot.sql_generator import generate_sql
+
+from backend.chatbot.sql_generator import (
+    generate_sql,
+    correct_sql
+)
+
 from backend.chatbot.sql_validator import validate_sql
 from backend.chatbot.query_executor import execute_query
 
@@ -99,6 +105,87 @@ def _failure_response(message, conversation_id, sql=None):
         "visualization": None,
         "conversation_id": conversation_id
     }
+
+
+def _get_mysql_error_number(error):
+    """
+    Safely inspect an exception and its chained causes
+    to identify the underlying MySQL error number.
+
+    SQLAlchemy commonly wraps the original MySQL connector
+    exception inside its .orig attribute.
+    """
+
+    pending_errors = [error]
+    visited = set()
+
+    while pending_errors:
+
+        current_error = pending_errors.pop(0)
+
+        if current_error is None or id(current_error) in visited:
+            continue
+
+        visited.add(id(current_error))
+
+        # Check the original database driver exception.
+        original_error = getattr(current_error, "orig", None)
+
+        if original_error is not None:
+
+            error_number = getattr(original_error, "errno", None)
+
+            if isinstance(error_number, int):
+                return error_number
+
+            original_args = getattr(original_error, "args", ())
+
+            if (
+                isinstance(original_args, tuple)
+                and original_args
+                and isinstance(original_args[0], int)
+            ):
+                return original_args[0]
+
+            pending_errors.append(original_error)
+
+        # Check whether the current exception itself
+        # contains a MySQL error number.
+        error_number = getattr(current_error, "errno", None)
+
+        if isinstance(error_number, int):
+            return error_number
+
+        current_args = getattr(current_error, "args", ())
+
+        if (
+            isinstance(current_args, tuple)
+            and current_args
+            and isinstance(current_args[0], int)
+        ):
+            return current_args[0]
+
+        # Follow Python exception chaining.
+        pending_errors.append(
+            getattr(current_error, "__cause__", None)
+        )
+
+        pending_errors.append(
+            getattr(current_error, "__context__", None)
+        )
+
+    return None
+
+
+def _is_group_by_error(error):
+    """
+    Return True only for MySQL Error 1055.
+
+    This error is associated with ONLY_FULL_GROUP_BY
+    incompatibilities.
+    """
+
+    return _get_mysql_error_number(error) == 1055
 
 
 def _is_conversational_message(user_question):
@@ -213,12 +300,9 @@ def _is_visualization_request(user_question):
     """
     Identify requests that explicitly ask to visualize previous results.
 
-    New chart questions such as:
-        "Create a bar chart showing total sales by product"
+    New chart questions generate a new SQL query.
 
-    must generate a new SQL query.
-
-    Only requests referring to previous or last query results should
+    Only requests referring to previous or last query results
     reuse previously generated SQL.
     """
 
@@ -444,6 +528,103 @@ def _handle_visualization_request(
     }
 
 
+def _execute_generated_sql(
+    schema,
+    sql_result,
+    user_question,
+    conversation_history,
+    dataset_id,
+    user_id
+):
+    """
+    Validate and execute generated SQL.
+
+    If the database returns MySQL Error 1055, request one
+    corrected SQL query, validate it, and retry execution once.
+
+    No additional retry is performed if the corrected query fails.
+    """
+
+    sql_query = sql_result.get("sql")
+    sql_explanation = sql_result.get("explanation")
+
+    # 1. Validate original generated SQL.
+    validated_query = validate_sql(
+        sql_query,
+        schema["table_name"]
+    )
+
+    try:
+
+        # 2. First execution attempt.
+        query_result = execute_query(
+            validated_query=validated_query,
+            dataset_id=dataset_id,
+            user_id=user_id
+        )
+
+        return validated_query, query_result, sql_explanation
+
+    except RuntimeError as execution_error:
+
+        # 3. Only correct MySQL Error 1055.
+        if not _is_group_by_error(execution_error):
+            raise
+
+        logger.warning(
+            "MySQL Error 1055 detected. Attempting one SQL correction."
+        )
+
+    # 4. Request corrected SQL.
+    corrected_result = correct_sql(
+        schema=schema,
+        user_question=user_question,
+        failed_sql=validated_query["sql"],
+        error_description=(
+            "MySQL Error 1055: ONLY_FULL_GROUP_BY violation. "
+            "One or more selected expressions are incompatible "
+            "with the GROUP BY clause. Correct the aggregation "
+            "or window-function expressions while preserving "
+            "the original requested analysis."
+        ),
+        conversation_history=conversation_history
+    )
+
+    corrected_sql_query = corrected_result.get("sql")
+    corrected_explanation = corrected_result.get("explanation")
+
+    if not corrected_sql_query:
+
+        raise RuntimeError(
+            "The AI could not correct the SQL query after "
+            "the database reported a GROUP BY compatibility error."
+        )
+
+    # 5. Validate corrected SQL before execution.
+    corrected_validated_query = validate_sql(
+        corrected_sql_query,
+        schema["table_name"]
+    )
+
+    # 6. Retry execution exactly once.
+    # If this fails, the error is propagated. No second correction.
+    corrected_query_result = execute_query(
+        validated_query=corrected_validated_query,
+        dataset_id=dataset_id,
+        user_id=user_id
+    )
+
+    logger.info(
+        "SQL correction succeeded after MySQL Error 1055."
+    )
+
+    return (
+        corrected_validated_query,
+        corrected_query_result,
+        corrected_explanation or sql_explanation
+    )
+
+
 def analyze_dataset_question(
     dataset_id,
     user_id,
@@ -458,6 +639,7 @@ def analyze_dataset_question(
     - SQL generation
     - SQL validation
     - SQL execution
+    - One controlled SQL correction for MySQL Error 1055
     - Result formatting
     - AI response generation
     - Visualization
@@ -532,6 +714,9 @@ def analyze_dataset_question(
             conversation_history=history
         )
 
+        if not isinstance(sql_result, dict):
+            raise ValueError("The SQL generator returned an invalid response.")
+
         sql_query = sql_result.get("sql")
         sql_explanation = sql_result.get("explanation")
 
@@ -592,23 +777,34 @@ def analyze_dataset_question(
             conversation_id
         )
 
-    # 10. Validate SQL.
+    # 10. Validate and execute SQL.
+    #     If MySQL Error 1055 occurs, the helper attempts
+    #     one controlled correction and one retry.
     try:
 
-        validated_query = validate_sql(
-            sql_query,
-            schema["table_name"]
+        (
+            validated_query,
+            query_result,
+            sql_explanation
+        ) = _execute_generated_sql(
+            schema=schema,
+            sql_result=sql_result,
+            user_question=user_question,
+            conversation_history=history,
+            dataset_id=dataset_id,
+            user_id=user_id
         )
 
-    except ValueError as error:
+    except (ValueError, RuntimeError) as error:
 
         logger.warning(
-            "Generated SQL rejected: %s",
+            "SQL validation or execution failed: %s",
             error
         )
 
         message = (
-            f"The generated SQL query was rejected: {error}"
+            "The query could not be executed successfully. "
+            "Please review your question or try rephrasing it."
         )
 
         _save_assistant_message(
@@ -620,45 +816,14 @@ def analyze_dataset_question(
 
         return _failure_response(
             message,
-            conversation_id
-        )
-
-    # 11. Execute SQL with independent ownership verification.
-    try:
-
-        query_result = execute_query(
-            validated_query=validated_query,
-            dataset_id=dataset_id,
-            user_id=user_id
-        )
-
-    except (ValueError, RuntimeError) as error:
-
-        logger.warning(
-            "Query execution failed: %s",
-            error
-        )
-
-        message = str(error)
-
-        _save_assistant_message(
             conversation_id,
-            user_id,
-            dataset_id,
-            message,
-            generated_sql=validated_query["sql"]
-        )
-
-        return _failure_response(
-            message,
-            conversation_id,
-            validated_query["sql"]
+            sql_query
         )
 
     except Exception:
 
         logger.exception(
-            "Unexpected query execution failure."
+            "Unexpected SQL validation or execution failure."
         )
 
         message = (
@@ -669,17 +834,16 @@ def analyze_dataset_question(
             conversation_id,
             user_id,
             dataset_id,
-            message,
-            generated_sql=validated_query["sql"]
+            message
         )
 
         return _failure_response(
             message,
             conversation_id,
-            validated_query["sql"]
+            sql_query
         )
 
-    # 12. Format query results.
+    # 11. Format query results.
     try:
 
         formatted_result = format_query_results(
@@ -704,8 +868,7 @@ def analyze_dataset_question(
             conversation_id,
             user_id,
             dataset_id,
-            message,
-            generated_sql=validated_query["sql"]
+            message
         )
 
         return _failure_response(
@@ -714,7 +877,7 @@ def analyze_dataset_question(
             validated_query["sql"]
         )
 
-    # 13. Prepare visualization for the newly generated query.
+    # 12. Prepare visualization for the newly generated query.
     visualization = None
 
     try:
@@ -735,7 +898,7 @@ def analyze_dataset_question(
         visualization
     )
 
-    # 14. Generate natural-language answer.
+    # 13. Generate natural-language answer.
     try:
 
         ai_answer = generate_response(
@@ -783,20 +946,19 @@ def analyze_dataset_question(
             "conversation_id": conversation_id
         }
 
-    # 15. Save assistant response, SQL, query results,
-    #     and visualization metadata.
-    add_message(
+    # 14. Save assistant response, final successful SQL,
+    #     query results, and visualization metadata.
+    _save_assistant_message(
         conversation_id=conversation_id,
         user_id=user_id,
         dataset_id=dataset_id,
-        role="assistant",
         content=ai_answer,
         generated_sql=validated_query["sql"],
         query_results=formatted_result,
         visualization_metadata=visualization_metadata
     )
 
-    # 16. Return complete response.
+    # 15. Return complete response.
     return {
         "success": True,
         "message": "Analysis completed successfully.",

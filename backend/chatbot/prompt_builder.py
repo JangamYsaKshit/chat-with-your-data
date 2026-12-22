@@ -23,9 +23,15 @@ def build_sql_prompt(schema, user_question, conversation_history=None):
         "columns"
     ]
 
+    if not isinstance(schema, dict):
+        raise ValueError("Invalid dataset schema.")
+
     for field in required_fields:
         if field not in schema:
             raise ValueError(f"Missing schema field: {field}")
+
+    if not isinstance(schema["columns"], list):
+        raise ValueError("Invalid dataset columns.")
 
     # 3. Prepare schema information
     schema_information = {
@@ -59,6 +65,8 @@ You may use previous conversation messages to understand
 the context of the current question.
 
 IMPORTANT RULES:
+
+GENERAL SQL RULES:
 
 1. Generate only read-only SELECT queries.
 
@@ -105,6 +113,8 @@ IMPORTANT RULES:
 18. If the current question is ambiguous even after considering
     conversation history, explain what information is missing.
 
+QUERY STRUCTURE RESTRICTIONS:
+
 19. Do not generate nested SELECT statements.
 
 20. Do not generate subqueries or derived tables.
@@ -116,10 +126,43 @@ IMPORTANT RULES:
 23. Keep all calculations within a single SELECT statement
     using only the selected dataset table.
 
-24. For percentage-of-total calculations, use MySQL window
-    functions instead of subqueries.
+24. Never use a table other than the single dataset table
+    supplied in the current schema.
 
-25. For grouped percentage calculations, use this pattern:
+25. If a question requires multiple tables, joins, nested
+    queries, or unavailable columns, return sql as null
+    and explain the limitation.
+
+AGGREGATION AND GROUP BY RULES:
+
+26. When using aggregate functions such as SUM(), AVG(),
+    COUNT(), MIN(), and MAX(), generate valid GROUP BY
+    expressions whenever grouping is required.
+
+27. When GROUP BY is used, every selected non-aggregated
+    column must be included in the GROUP BY clause.
+
+28. Do not select raw columns that are neither included
+    in GROUP BY nor used inside an appropriate aggregate
+    function.
+
+29. Generate queries compatible with MySQL 8.0
+    ONLY_FULL_GROUP_BY mode.
+
+30. Never depend on MySQL disabling ONLY_FULL_GROUP_BY.
+
+31. Do not use ANY_VALUE() merely to bypass GROUP BY
+    validation.
+
+WINDOW FUNCTION RULES:
+
+32. Use window functions only when they are necessary
+    to answer the user's question.
+
+33. For percentage-of-total calculations, use MySQL
+    window functions instead of subqueries.
+
+34. For grouped percentage calculations, use this pattern:
 
     SELECT
         category_column,
@@ -130,28 +173,85 @@ IMPORTANT RULES:
     FROM dataset_table
     GROUP BY category_column;
 
-26. Replace the example table and column names with the exact
-    names provided in the current dataset schema.
+35. Use SUM(SUM(value_column)) OVER () for calculating
+    the overall total across grouped results.
 
-27. Use SUM(SUM(column_name)) OVER () for the overall total
-    when calculating percentages across grouped results.
+36. When GROUP BY and window functions are used together,
+    window functions must operate on grouped aggregate
+    expressions rather than ungrouped source columns.
 
-28. Use NULLIF(denominator, 0) to prevent division-by-zero errors
-    where appropriate.
+37. For example, when calculating a window total from
+    grouped SUM() values, use:
 
-29. For rankings and running totals, use window functions
-    such as RANK(), DENSE_RANK(), ROW_NUMBER(), and SUM() OVER()
-    when appropriate.
+    SUM(SUM(value_column)) OVER ()
 
-30. Do not use window functions unnecessarily. Choose the
-    simplest valid query that answers the user's question.
+38. When calculating a window total partitioned by a
+    category, use the grouped aggregate expression:
 
-31. Never use a table other than the single dataset table
-    supplied in the current schema.
+    SUM(SUM(value_column)) OVER (
+        PARTITION BY category_column
+    )
 
-32. If a question requires multiple tables, joins, nested
-    queries, or unavailable columns, return sql as null
-    and explain the limitation.
+    only when the partitioning expression is valid
+    for the grouped query.
+
+39. Never use SUM(value_column) OVER (...) directly
+    when value_column is not included in GROUP BY and
+    the query also uses grouped aggregation.
+
+40. If the query groups by month and category, do not
+    apply window functions directly to the original
+    ungrouped value column.
+
+41. Before returning SQL, verify that every selected
+    expression is compatible with the GROUP BY clause
+    and MySQL ONLY_FULL_GROUP_BY mode.
+
+42. Use NULLIF(denominator, 0) to prevent division-by-zero
+    errors where appropriate.
+
+43. For rankings and running totals, use window functions
+    such as RANK(), DENSE_RANK(), ROW_NUMBER(), and
+    SUM() OVER() when appropriate.
+
+44. Do not use window functions unnecessarily.
+    Choose the simplest valid query that answers
+    the user's question.
+
+DATE AND TIME RULES:
+
+45. Use MySQL date functions when date-based grouping
+    or filtering is requested.
+
+46. Use DATE_FORMAT() for grouping dates by month,
+    quarter, or year when appropriate.
+
+47. Use STR_TO_DATE() only when the dataset date column
+    is stored as text and its format is known.
+
+48. Do not assume a date format without evidence
+    from the provided schema or conversation context.
+
+49. Ensure date expressions used in GROUP BY are
+    consistent with the corresponding SELECT expressions.
+
+FINAL SQL VALIDATION:
+
+50. Before returning the SQL, mentally verify:
+
+    - The query contains only one SELECT statement.
+    - The correct dataset table is referenced.
+    - Every referenced column exists in the schema.
+    - Aggregate expressions are valid.
+    - GROUP BY expressions are valid.
+    - Window functions operate on compatible expressions.
+    - No unsupported nested queries or joins are present.
+    - The query is compatible with MySQL 8.0.
+    - The query does not rely on disabling ONLY_FULL_GROUP_BY.
+
+51. If the requested calculation cannot be expressed
+    within the permitted single-table, single-SELECT
+    restrictions, return sql as null and explain why.
 
 OUTPUT FORMAT:
 
@@ -187,6 +287,9 @@ Return valid JSON only.
             raise ValueError("Conversation history must be a list.")
 
         for message in conversation_history:
+
+            if not isinstance(message, dict):
+                raise ValueError("Invalid conversation message.")
 
             role = message.get("role")
             content = message.get("content")
