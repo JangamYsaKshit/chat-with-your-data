@@ -36,12 +36,16 @@ class FakeResult:
     def __init__(self, rows=None, columns=None):
         self.rows = rows or []
         self.columns = columns or []
+        self.closed = False
 
     def keys(self):
         return self.columns
 
     def fetchmany(self, size):
         return self.rows[:size]
+
+    def close(self):
+        self.closed = True
 
 
 class FakeConnection:
@@ -105,10 +109,18 @@ def mock_dataset(monkeypatch):
     )
 
 
-def setup_fake_database(monkeypatch, rows=None, columns=None, error=None):
+def setup_fake_database(
+    monkeypatch,
+    rows=None,
+    columns=None,
+    error=None,
+):
     result = FakeResult(
         rows=rows,
-        columns=columns or ["Employee_ID", "Employee_Name"],
+        columns=columns or [
+            "Employee_ID",
+            "Employee_Name",
+        ],
     )
 
     connection = FakeConnection(
@@ -121,6 +133,8 @@ def setup_fake_database(monkeypatch, rows=None, columns=None, error=None):
         "engine",
         FakeEngine(connection),
     )
+
+    return result
 
 
 # --------------------------------------------------
@@ -139,7 +153,7 @@ def test_successful_query_execution(monkeypatch, mock_dataset):
         }),
     ]
 
-    setup_fake_database(
+    fake_result = setup_fake_database(
         monkeypatch,
         rows=rows,
     )
@@ -161,6 +175,7 @@ def test_successful_query_execution(monkeypatch, mock_dataset):
     assert isinstance(result["rows"], list)
     assert result["row_count"] == 2
     assert result["truncated"] is False
+    assert fake_result.closed is True
 
 
 # --------------------------------------------------
@@ -168,7 +183,7 @@ def test_successful_query_execution(monkeypatch, mock_dataset):
 # --------------------------------------------------
 
 def test_empty_query_result(monkeypatch, mock_dataset):
-    setup_fake_database(
+    fake_result = setup_fake_database(
         monkeypatch,
         rows=[],
     )
@@ -192,6 +207,7 @@ def test_empty_query_result(monkeypatch, mock_dataset):
     assert result["rows"] == []
     assert result["row_count"] == 0
     assert result["truncated"] is False
+    assert fake_result.closed is True
 
 
 # --------------------------------------------------
@@ -266,7 +282,10 @@ def test_reject_invalid_input():
 # 7. Reject invalid dataset ID
 # --------------------------------------------------
 
-@pytest.mark.parametrize("dataset_id", [0, -1, None, True, "1"])
+@pytest.mark.parametrize(
+    "dataset_id",
+    [0, -1, None, True, "1"],
+)
 def test_reject_invalid_dataset_id(dataset_id, mock_dataset):
     validated_query = {
         "valid": True,
@@ -286,7 +305,10 @@ def test_reject_invalid_dataset_id(dataset_id, mock_dataset):
 # 8. Reject invalid user ID
 # --------------------------------------------------
 
-@pytest.mark.parametrize("user_id", [0, -1, None, True, "1"])
+@pytest.mark.parametrize(
+    "user_id",
+    [0, -1, None, True, "1"],
+)
 def test_reject_invalid_user_id(user_id, mock_dataset):
     validated_query = {
         "valid": True,
@@ -372,7 +394,9 @@ def test_reject_unauthorized_column(mock_dataset):
 def test_database_execution_error(monkeypatch, mock_dataset):
     setup_fake_database(
         monkeypatch,
-        error=SQLAlchemyError("Simulated database error"),
+        error=SQLAlchemyError(
+            "Simulated database error"
+        ),
     )
 
     validated_query = {
@@ -402,7 +426,7 @@ def test_maximum_row_limit(monkeypatch, mock_dataset):
         for index in range(501)
     ]
 
-    setup_fake_database(
+    fake_result = setup_fake_database(
         monkeypatch,
         rows=rows,
     )
@@ -423,6 +447,7 @@ def test_maximum_row_limit(monkeypatch, mock_dataset):
     assert result["row_count"] == 500
     assert len(result["rows"]) == 500
     assert result["truncated"] is True
+    assert fake_result.closed is True
 
 
 # --------------------------------------------------
