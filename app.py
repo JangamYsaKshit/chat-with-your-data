@@ -34,7 +34,7 @@ from frontend.auth_component import auth_component
 
 
 # =========================================================
-# . APPLICATION CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # =========================================================
 
 st.set_page_config(
