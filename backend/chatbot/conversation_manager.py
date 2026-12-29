@@ -1,3 +1,4 @@
+
 import json
 import logging
 from datetime import date, datetime
@@ -63,7 +64,11 @@ def create_conversation(user_id, dataset_id, conversation_title=None):
     _validate_id(user_id, "user ID")
     _validate_id(dataset_id, "dataset ID")
 
-    title = conversation_title or "New Conversation"
+    # Use the default title only when the argument is None.
+    if conversation_title is None:
+        title = "New Conversation"
+    else:
+        title = conversation_title
 
     if not isinstance(title, str) or not title.strip():
         raise ValueError("Conversation title cannot be empty.")

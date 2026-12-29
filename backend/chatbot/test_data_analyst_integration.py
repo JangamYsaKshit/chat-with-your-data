@@ -8,7 +8,7 @@ from backend.chatbot.data_analyst import analyze_dataset_question
 # TEST CONFIGURATION
 # =====================================================
 
-DATASET_ID = 6
+DATASET_ID = 8
 USER_ID = 1
 
 USER_QUESTION = "What is the total revenue?"

@@ -1,9 +1,13 @@
 
-from backend.chatbot.llm_client import test_groq_connection
+from backend.chatbot.llm_client import (
+    test_groq_connection as check_groq_connection
+)
+
 
 if __name__ == "__main__":
     try:
-        answer = test_groq_connection()
+        answer = check_groq_connection()
+
         print("Groq connection successful!")
         print("AI Response:", answer)
 
