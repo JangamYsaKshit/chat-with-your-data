@@ -1,587 +1,588 @@
 
-import json
-from types import SimpleNamespace
-
 import pytest
 
-from backend.chatbot import sql_generator
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.chatbot import query_executor
 
 
 # --------------------------------------------------
 # Test configuration
 # --------------------------------------------------
 
-SCHEMA = {
-    "dataset_id": 16,
-    "dataset_name": "Customer Dataset",
-    "table_name": "dataset_8d67d5f3aa4141358f021e01720a844f",
-    "columns": [
-        {
-            "column_name": "Customer_ID",
-            "data_type": "int",
-        },
-        {
-            "column_name": "Country",
-            "data_type": "varchar",
-        },
-        {
-            "column_name": "Monthly_Spend_EUR",
-            "data_type": "decimal",
-        },
-    ],
+DATASET_ID = 16
+USER_ID = 2
+
+TABLE_NAME = "dataset_8d67d5f3aa4141358f021e01720a844f"
+
+ALLOWED_COLUMNS = [
+    "Customer_ID",
+    "Country",
+    "Monthly_Spend_EUR"
+]
+
+VALIDATED_QUERY = {
+    "valid": True,
+    "sql": (
+        f"SELECT Country, COUNT(*) AS customer_count "
+        f"FROM {TABLE_NAME} "
+        f"GROUP BY Country"
+    ),
+    "table_name": TABLE_NAME
 }
 
-USER_QUESTION = "How many customers are there in each country?"
+DATASET = {
+    "dataset_id": DATASET_ID,
+    "user_id": USER_ID,
+    "table_name": TABLE_NAME
+}
 
-VALID_SQL = """
-SELECT Country, COUNT(*) AS customer_count
-FROM dataset_8d67d5f3aa4141358f021e01720a844f
-GROUP BY Country
-"""
-
-VALID_EXPLANATION = "Counts the customers in each country."
+DATASET_COLUMNS = [
+    {"column_name": column}
+    for column in ALLOWED_COLUMNS
+]
 
 
 # --------------------------------------------------
-# Mock Groq response helpers
+# Fake database objects
 # --------------------------------------------------
 
-def create_response(content):
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content=content
-                )
-            )
-        ]
-    )
+class FakeRow:
+    def __init__(self, data):
+        self._mapping = data
 
 
-def create_json_response(
-    sql=VALID_SQL,
-    explanation=VALID_EXPLANATION,
+class FakeResult:
+    def __init__(self, rows=None, columns=None):
+        self.rows = rows or []
+        self.columns = columns or []
+        self.closed = False
+        self.fetchmany_limit = None
+
+    def keys(self):
+        return self.columns
+
+    def fetchmany(self, limit):
+        self.fetchmany_limit = limit
+        return self.rows[:limit]
+
+    def close(self):
+        self.closed = True
+
+
+class FakeConnection:
+    def __init__(self, result=None, error=None):
+        self.result = result or FakeResult()
+        self.error = error
+        self.executed_sql = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def execute(self, sql):
+        self.executed_sql = str(sql)
+
+        if self.error is not None:
+            raise self.error
+
+        return self.result
+
+
+class FakeEngine:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def connect(self):
+        return self.connection
+
+
+# --------------------------------------------------
+# Test helpers
+# --------------------------------------------------
+
+def setup_fake_database(
+    monkeypatch,
+    rows=None,
+    columns=None,
+    database_error=None
 ):
-    return create_response(
-        json.dumps({
-            "sql": sql,
-            "explanation": explanation,
-        })
+    fake_result = FakeResult(
+        rows=rows,
+        columns=columns or ["Country", "customer_count"]
     )
 
+    fake_connection = FakeConnection(
+        result=fake_result,
+        error=database_error
+    )
 
-def mock_groq(monkeypatch, response=None, error=None):
-    calls = []
+    fake_engine = FakeEngine(fake_connection)
 
-    def fake_create(**kwargs):
-        calls.append(kwargs)
-
-        if error is not None:
-            raise error
-
-        return response or create_json_response()
-
-    fake_client = SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=fake_create
-            )
-        )
+    monkeypatch.setattr(
+        query_executor,
+        "engine",
+        fake_engine
     )
 
     monkeypatch.setattr(
-        sql_generator,
-        "client",
-        fake_client,
+        query_executor,
+        "get_dataset_by_id",
+        lambda **kwargs: DATASET
     )
 
-    return calls
+    monkeypatch.setattr(
+        query_executor,
+        "get_dataset_columns",
+        lambda **kwargs: DATASET_COLUMNS
+    )
+
+    validation_calls = []
+
+    def fake_validate_sql(**kwargs):
+        validation_calls.append(kwargs)
+
+        return {
+            "valid": True,
+            "sql": kwargs["sql_query"],
+            "table_name": kwargs["allowed_table"]
+        }
+
+    monkeypatch.setattr(
+        query_executor,
+        "validate_sql",
+        fake_validate_sql
+    )
+
+    return (
+        fake_connection,
+        fake_result,
+        validation_calls
+    )
+
+
+def execute_valid_query():
+    return query_executor.execute_query(
+        validated_query=VALIDATED_QUERY.copy(),
+        dataset_id=DATASET_ID,
+        user_id=USER_ID
+    )
 
 
 # --------------------------------------------------
-# 1. SQL response parsing
+# 1. Successful query execution
 # --------------------------------------------------
 
-def test_parse_valid_sql_response():
-    response = create_json_response()
-
-    result = sql_generator._parse_sql_response(response)
-
-    assert result["sql"].strip() == VALID_SQL.strip()
-    assert result["explanation"] == VALID_EXPLANATION
-
-
-def test_parse_sql_with_extra_whitespace():
-    response = create_json_response(
-        sql=f"  {VALID_SQL}  ",
-        explanation="  Valid SQL query.  ",
-    )
-
-    result = sql_generator._parse_sql_response(response)
-
-    assert result["sql"] == VALID_SQL.strip()
-    assert result["explanation"] == "Valid SQL query."
-
-
-def test_parse_null_sql_response():
-    response = create_json_response(
-        sql=None,
-        explanation="The requested analysis cannot be generated.",
-    )
-
-    result = sql_generator._parse_sql_response(response)
-
-    assert result["sql"] is None
-    assert result["explanation"] == (
-        "The requested analysis cannot be generated."
-    )
-
-
-def test_parse_empty_sql_as_none():
-    response = create_json_response(
-        sql="   ",
-    )
-
-    result = sql_generator._parse_sql_response(response)
-
-    assert result["sql"] is None
-
-
-def test_parse_empty_explanation():
-    response = create_json_response(
-        explanation="   ",
-    )
-
-    result = sql_generator._parse_sql_response(response)
-
-    assert result["explanation"] == "SQL generated successfully."
-
-
-# --------------------------------------------------
-# 2. Invalid AI response handling
-# --------------------------------------------------
-
-def test_reject_invalid_response_structure():
-    response = SimpleNamespace()
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_empty_response():
-    response = create_response("")
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_non_string_response():
-    response = create_response(None)
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_invalid_json():
-    response = create_response(
-        '{"sql": "SELECT * FROM employees"'
-    )
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_non_object_json():
-    response = create_response(
-        '["SELECT * FROM employees"]'
-    )
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_non_string_sql():
-    response = create_response(
-        json.dumps({
-            "sql": 123,
-            "explanation": "Invalid SQL response.",
+def test_successful_query_execution(monkeypatch):
+    rows = [
+        FakeRow({
+            "Country": "Germany",
+            "customer_count": 15
+        }),
+        FakeRow({
+            "Country": "India",
+            "customer_count": 20
         })
-    )
+    ]
 
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_missing_explanation():
-    response = create_response(
-        json.dumps({
-            "sql": VALID_SQL,
-        })
-    )
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-def test_reject_non_string_explanation():
-    response = create_response(
-        json.dumps({
-            "sql": VALID_SQL,
-            "explanation": 123,
-        })
-    )
-
-    with pytest.raises(ValueError):
-        sql_generator._parse_sql_response(response)
-
-
-# --------------------------------------------------
-# 3. Groq API request handling
-# --------------------------------------------------
-
-def test_successful_groq_request(monkeypatch):
-    calls = mock_groq(
+    connection, result, validation_calls = setup_fake_database(
         monkeypatch,
-        response=create_json_response(),
+        rows=rows
     )
 
-    result = sql_generator._request_sql_response(
-        [{"role": "user", "content": "Generate SQL"}]
+    response = execute_valid_query()
+
+    assert response["success"] is True
+    assert response["columns"] == [
+        "Country",
+        "customer_count"
+    ]
+    assert response["row_count"] == 2
+    assert response["truncated"] is False
+    assert response["max_rows"] == 500
+    assert response["table_name"] == TABLE_NAME
+
+    assert response["rows"] == [
+        {
+            "Country": "Germany",
+            "customer_count": 15
+        },
+        {
+            "Country": "India",
+            "customer_count": 20
+        }
+    ]
+
+    assert len(validation_calls) == 1
+    assert result.closed is True
+
+
+def test_empty_query_results(monkeypatch):
+    _, result, _ = setup_fake_database(
+        monkeypatch,
+        rows=[],
+        columns=["Country", "customer_count"]
     )
 
-    assert result["sql"].strip() == VALID_SQL.strip()
-    assert len(calls) == 1
+    response = execute_valid_query()
 
-    assert calls[0]["model"] == sql_generator.MODEL_NAME
-    assert calls[0]["temperature"] == 0
-    assert calls[0]["max_completion_tokens"] == 3000
-    assert calls[0]["response_format"] == {
-        "type": "json_object"
+    assert response["success"] is True
+    assert response["rows"] == []
+    assert response["row_count"] == 0
+    assert response["truncated"] is False
+    assert result.closed is True
+
+
+# --------------------------------------------------
+# 2. Validated query input checks
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "validated_query",
+    [
+        None,
+        [],
+        "SELECT * FROM dataset",
+        123
+    ]
+)
+def test_reject_invalid_query_structure(validated_query):
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            validated_query,
+            DATASET_ID,
+            USER_ID
+        )
+
+
+def test_reject_unvalidated_query():
+    query = VALIDATED_QUERY.copy()
+    query["valid"] = False
+
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            query,
+            DATASET_ID,
+            USER_ID
+        )
+
+
+@pytest.mark.parametrize(
+    "sql_query",
+    [
+        None,
+        "",
+        "   ",
+        123
+    ]
+)
+def test_reject_invalid_sql(sql_query):
+    query = VALIDATED_QUERY.copy()
+    query["sql"] = sql_query
+
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            query,
+            DATASET_ID,
+            USER_ID
+        )
+
+
+# --------------------------------------------------
+# 3. Dataset and user ID validation
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "dataset_id",
+    [0, -1, None, True, "16", 1.5]
+)
+def test_reject_invalid_dataset_id(dataset_id):
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            VALIDATED_QUERY,
+            dataset_id,
+            USER_ID
+        )
+
+
+@pytest.mark.parametrize(
+    "user_id",
+    [0, -1, None, True, "2", 1.5]
+)
+def test_reject_invalid_user_id(user_id):
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            VALIDATED_QUERY,
+            DATASET_ID,
+            user_id
+        )
+
+
+# --------------------------------------------------
+# 4. Dataset ownership verification
+# --------------------------------------------------
+
+def test_reject_unauthorized_dataset(monkeypatch):
+    monkeypatch.setattr(
+        query_executor,
+        "get_dataset_by_id",
+        lambda **kwargs: None
+    )
+
+    with pytest.raises(ValueError):
+        execute_valid_query()
+
+
+def test_dataset_ownership_uses_correct_ids(monkeypatch):
+    captured = {}
+
+    # First install all default mocks.
+    setup_fake_database(monkeypatch)
+
+    # Then replace the dataset lookup mock.
+    def fake_get_dataset(**kwargs):
+        captured.update(kwargs)
+        return DATASET
+
+    monkeypatch.setattr(
+        query_executor,
+        "get_dataset_by_id",
+        fake_get_dataset
+    )
+
+    execute_valid_query()
+
+    assert captured == {
+        "dataset_id": DATASET_ID,
+        "user_id": USER_ID
     }
 
 
-def test_groq_api_failure(monkeypatch):
-    mock_groq(
-        monkeypatch,
-        error=Exception("Simulated Groq API failure"),
+# --------------------------------------------------
+# 5. Table validation
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "table_name",
+    [
+        None,
+        "",
+        "customers",
+        "dataset_123",
+        "dataset_" + "G" * 32,
+        "dataset_" + "a" * 31
+    ]
+)
+def test_reject_invalid_dataset_table_name(
+    monkeypatch,
+    table_name
+):
+    monkeypatch.setattr(
+        query_executor,
+        "get_dataset_by_id",
+        lambda **kwargs: {
+            **DATASET,
+            "table_name": table_name
+        }
     )
 
-    with pytest.raises(RuntimeError):
-        sql_generator._request_sql_response(
-            [{"role": "user", "content": "Generate SQL"}]
+    with pytest.raises(ValueError):
+        execute_valid_query()
+
+
+def test_reject_unauthorized_table(monkeypatch):
+    setup_fake_database(monkeypatch)
+
+    query = VALIDATED_QUERY.copy()
+    query["table_name"] = "dataset_" + "a" * 32
+
+    with pytest.raises(ValueError):
+        query_executor.execute_query(
+            query,
+            DATASET_ID,
+            USER_ID
         )
 
 
 # --------------------------------------------------
-# 4. SQL generation
+# 6. Column metadata validation
 # --------------------------------------------------
 
-def test_generate_sql_success(monkeypatch):
-    expected_messages = [
-        {
-            "role": "user",
-            "content": "Generate SQL for customers.",
-        }
+@pytest.mark.parametrize(
+    "dataset_columns",
+    [
+        None,
+        [],
+        "invalid",
+        [{}],
+        [{"column_name": None}],
+        [{"column_name": ""}],
+        [{"column_name": 123}]
     ]
+)
+def test_reject_invalid_column_metadata(
+    monkeypatch,
+    dataset_columns
+):
+    setup_fake_database(monkeypatch)
 
     monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        lambda **kwargs: expected_messages,
+        query_executor,
+        "get_dataset_columns",
+        lambda **kwargs: dataset_columns
     )
 
-    mock_groq(
-        monkeypatch,
-        response=create_json_response(),
-    )
-
-    result = sql_generator.generate_sql(
-        SCHEMA,
-        USER_QUESTION,
-    )
-
-    assert result["sql"].strip() == VALID_SQL.strip()
-    assert result["explanation"] == VALID_EXPLANATION
+    with pytest.raises(ValueError):
+        execute_valid_query()
 
 
-def test_generate_sql_with_conversation_history(monkeypatch):
-    history = [
-        {
-            "role": "user",
-            "content": "Show customer information.",
-        },
-        {
-            "role": "assistant",
-            "content": "What would you like to know?",
-        },
-    ]
-
+def test_column_metadata_uses_correct_ids(monkeypatch):
     captured = {}
 
-    def fake_build_prompt(**kwargs):
+    setup_fake_database(monkeypatch)
+
+    def fake_get_columns(**kwargs):
         captured.update(kwargs)
-        return [{"role": "user", "content": "Generate SQL"}]
+        return DATASET_COLUMNS
 
     monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        fake_build_prompt,
+        query_executor,
+        "get_dataset_columns",
+        fake_get_columns
     )
 
-    mock_groq(monkeypatch)
+    execute_valid_query()
 
-    sql_generator.generate_sql(
-        SCHEMA,
-        USER_QUESTION,
-        conversation_history=history,
-    )
-
-    assert captured["schema"] == SCHEMA
-    assert captured["user_question"] == USER_QUESTION
-    assert captured["conversation_history"] == history
-
-
-def test_generate_sql_reject_empty_question():
-    with pytest.raises(ValueError):
-        sql_generator.generate_sql(
-            SCHEMA,
-            "",
-        )
-
-
-def test_generate_sql_reject_whitespace_question():
-    with pytest.raises(ValueError):
-        sql_generator.generate_sql(
-            SCHEMA,
-            "   ",
-        )
-
-
-def test_generate_sql_reject_non_string_question():
-    with pytest.raises(ValueError):
-        sql_generator.generate_sql(
-            SCHEMA,
-            None,
-        )
+    assert captured == {
+        "dataset_id": DATASET_ID,
+        "user_id": USER_ID
+    }
 
 
 # --------------------------------------------------
-# 5. SQL correction
+# 7. SQL revalidation
 # --------------------------------------------------
 
-def test_correct_sql_success(monkeypatch):
-    failed_sql = "SELECT Unknown_Column FROM employees"
-
-    captured_messages = []
-
-    def fake_build_prompt(**kwargs):
-        captured_messages.extend([
-            {
-                "role": "system",
-                "content": "Original SQL instructions.",
-            },
-            {
-                "role": "user",
-                "content": "Original question and schema.",
-            },
-        ])
-
-        return captured_messages
-
-    monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        fake_build_prompt,
+def test_sql_is_revalidated_with_trusted_metadata(monkeypatch):
+    _, _, validation_calls = setup_fake_database(
+        monkeypatch
     )
 
-    calls = mock_groq(
+    execute_valid_query()
+
+    assert len(validation_calls) == 1
+
+    assert validation_calls[0]["sql_query"] == (
+        VALIDATED_QUERY["sql"]
+    )
+
+    assert validation_calls[0]["allowed_table"] == TABLE_NAME
+
+    assert validation_calls[0]["allowed_columns"] == (
+        ALLOWED_COLUMNS
+    )
+
+
+def test_reject_sql_when_revalidation_fails(monkeypatch):
+    setup_fake_database(monkeypatch)
+
+    def fake_validate_sql(**kwargs):
+        raise ValueError("SQL validation failed.")
+
+    monkeypatch.setattr(
+        query_executor,
+        "validate_sql",
+        fake_validate_sql
+    )
+
+    with pytest.raises(ValueError):
+        execute_valid_query()
+
+
+# --------------------------------------------------
+# 8. MySQL execution-time limit
+# --------------------------------------------------
+
+def test_execution_time_hint_is_added(monkeypatch):
+    connection, _, _ = setup_fake_database(
+        monkeypatch
+    )
+
+    execute_valid_query()
+
+    assert (
+        "MAX_EXECUTION_TIME(10000)"
+        in connection.executed_sql
+    )
+
+    assert connection.executed_sql.lstrip().startswith(
+        "SELECT"
+    )
+
+
+# --------------------------------------------------
+# 9. Maximum result limit
+# --------------------------------------------------
+
+def test_query_result_is_limited_to_500_rows(monkeypatch):
+    rows = [
+        FakeRow({
+            "Customer_ID": index
+        })
+        for index in range(501)
+    ]
+
+    _, result, _ = setup_fake_database(
         monkeypatch,
-        response=create_json_response(),
+        rows=rows,
+        columns=["Customer_ID"]
     )
 
-    result = sql_generator.correct_sql(
-        schema=SCHEMA,
-        user_question=USER_QUESTION,
-        failed_sql=failed_sql,
-        error_description="Unknown column 'Unknown_Column'.",
+    response = execute_valid_query()
+
+    assert result.fetchmany_limit == 501
+    assert response["row_count"] == 500
+    assert len(response["rows"]) == 500
+    assert response["truncated"] is True
+    assert response["rows"][0]["Customer_ID"] == 0
+    assert response["rows"][-1]["Customer_ID"] == 499
+    assert result.closed is True
+
+
+def test_query_result_under_limit_is_not_truncated(monkeypatch):
+    rows = [
+        FakeRow({"Customer_ID": index})
+        for index in range(10)
+    ]
+
+    setup_fake_database(
+        monkeypatch,
+        rows=rows,
+        columns=["Customer_ID"]
     )
 
-    assert result["sql"].strip() == VALID_SQL.strip()
-    assert result["explanation"] == VALID_EXPLANATION
+    response = execute_valid_query()
 
-    assert len(calls) == 1
-
-    messages = calls[0]["messages"]
-
-    assert any(
-        message["role"] == "system"
-        and "CORRECTION RULES" in message["content"]
-        for message in messages
-    )
-
-    assert any(
-        message["role"] == "user"
-        and failed_sql in message["content"]
-        for message in messages
-    )
+    assert response["row_count"] == 10
+    assert response["truncated"] is False
 
 
-def test_correct_sql_preserves_original_question(monkeypatch):
-    captured = {}
+# --------------------------------------------------
+# 10. Database error handling
+# --------------------------------------------------
 
-    def fake_build_prompt(**kwargs):
-        captured.update(kwargs)
-
-        return [
-            {
-                "role": "system",
-                "content": "Original instructions.",
-            },
-            {
-                "role": "user",
-                "content": "Original schema.",
-            },
-        ]
-
-    monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        fake_build_prompt,
-    )
-
-    mock_groq(monkeypatch)
-
-    sql_generator.correct_sql(
-        schema=SCHEMA,
-        user_question=USER_QUESTION,
-        failed_sql="SELECT Unknown_Column",
-        error_description="Unknown column.",
-    )
-
-    assert captured["schema"] == SCHEMA
-    assert captured["user_question"] == USER_QUESTION
-
-
-def test_correct_sql_reject_empty_question():
-    with pytest.raises(ValueError):
-        sql_generator.correct_sql(
-            SCHEMA,
-            "",
-            "SELECT * FROM employees",
-            "Database error",
+def test_database_execution_error(monkeypatch):
+    setup_fake_database(
+        monkeypatch,
+        database_error=SQLAlchemyError(
+            "Simulated database error"
         )
-
-
-def test_correct_sql_reject_empty_failed_sql():
-    with pytest.raises(ValueError):
-        sql_generator.correct_sql(
-            SCHEMA,
-            USER_QUESTION,
-            "",
-            "Database error",
-        )
-
-
-def test_correct_sql_reject_empty_error():
-    with pytest.raises(ValueError):
-        sql_generator.correct_sql(
-            SCHEMA,
-            USER_QUESTION,
-            "SELECT * FROM employees",
-            "",
-        )
-
-
-def test_correct_sql_truncates_long_error(monkeypatch):
-    captured_messages = []
-
-    def fake_build_prompt(**kwargs):
-        return [
-            {
-                "role": "system",
-                "content": "Original instructions.",
-            },
-            {
-                "role": "user",
-                "content": "Original schema.",
-            },
-        ]
-
-    monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        fake_build_prompt,
     )
 
-    def fake_request(messages):
-        captured_messages.extend(messages)
-
-        return {
-            "sql": VALID_SQL.strip(),
-            "explanation": VALID_EXPLANATION,
-        }
-
-    monkeypatch.setattr(
-        sql_generator,
-        "_request_sql_response",
-        fake_request,
-    )
-
-    long_error = "E" * 1500
-
-    sql_generator.correct_sql(
-        schema=SCHEMA,
-        user_question=USER_QUESTION,
-        failed_sql="SELECT Unknown_Column",
-        error_description=long_error,
-    )
-
-    correction_user_message = captured_messages[-1]["content"]
-
-    assert "E" * 1000 in correction_user_message
-    assert "E" * 1001 not in correction_user_message
-
-
-def test_correct_sql_strips_failed_sql(monkeypatch):
-    captured_messages = []
-
-    monkeypatch.setattr(
-        sql_generator,
-        "build_sql_prompt",
-        lambda **kwargs: [
-            {
-                "role": "system",
-                "content": "Original instructions.",
-            },
-            {
-                "role": "user",
-                "content": "Original schema.",
-            },
-        ],
-    )
-
-    def fake_request(messages):
-        captured_messages.extend(messages)
-
-        return {
-            "sql": VALID_SQL.strip(),
-            "explanation": VALID_EXPLANATION,
-        }
-
-    monkeypatch.setattr(
-        sql_generator,
-        "_request_sql_response",
-        fake_request,
-    )
-
-    sql_generator.correct_sql(
-        schema=SCHEMA,
-        user_question=USER_QUESTION,
-        failed_sql="  SELECT Unknown_Column  ",
-        error_description="Unknown column.",
-    )
-
-    correction_user_message = captured_messages[-1]["content"]
-
-    assert "  SELECT Unknown_Column  " not in correction_user_message
-    assert "SELECT Unknown_Column" in correction_user_message
+    with pytest.raises(
+        RuntimeError,
+        match="Database query execution failed"
+    ):
+        execute_valid_query()
