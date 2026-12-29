@@ -121,14 +121,13 @@ def validate_schema(schema):
 
         seen_column_names.add(column_name)
 
-        # Optional profiling fields must have expected structures.
-        structured_fields = [
+        # Numerical and date profiling information must be dictionaries.
+        dictionary_fields = [
             "numerical_statistics",
-            "boolean_distribution",
             "date_information"
         ]
 
-        for field in structured_fields:
+        for field in dictionary_fields:
 
             value = column.get(field)
 
@@ -136,6 +135,43 @@ def validate_schema(schema):
                 raise ValueError(
                     f"Invalid {field} for column {column_name}."
                 )
+
+        # Boolean distribution must be a list of dictionaries.
+        boolean_distribution = column.get("boolean_distribution")
+
+        if boolean_distribution is not None:
+
+            if not isinstance(boolean_distribution, list):
+                raise ValueError(
+                    f"Invalid boolean_distribution for column {column_name}."
+                )
+
+            for item in boolean_distribution:
+
+                if (
+                    not isinstance(item, dict)
+                    or "value" not in item
+                    or "count" not in item
+                ):
+                    raise ValueError(
+                        f"Invalid boolean_distribution for column {column_name}."
+                    )
+
+                count = item["count"]
+
+                if (
+                    isinstance(count, bool)
+                    or not isinstance(count, int)
+                    or count < 0
+                ):
+                    raise ValueError(
+                        f"Invalid boolean_distribution for column {column_name}."
+                    )
+
+                if isinstance(item["value"], (dict, list)):
+                    raise ValueError(
+                        f"Invalid boolean_distribution for column {column_name}."
+                    )
 
     # Optional dataset profiling information
     profile_overview = schema.get("profile_overview")
