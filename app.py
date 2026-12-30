@@ -1241,7 +1241,6 @@ elif page == "AI Data Analyst":
         st.session_state["ai_active_dataset_id"] = selected_dataset_id
         st.session_state["ai_active_conversation_id"] = None
 
-        st.session_state.pop("ai_conversation_selector", None)
         st.session_state.pop("confirm_conversation_deletion", None)
 
     if "ai_active_conversation_id" not in st.session_state:
@@ -1290,7 +1289,6 @@ elif page == "AI Data Analyst":
 
     # Check that the active conversation belongs to this dataset.
     if active_conversation_id not in available_conversation_ids:
-
         active_conversation_id = None
 
         st.session_state["ai_active_conversation_id"] = None
@@ -1314,11 +1312,6 @@ elif page == "AI Data Analyst":
         ):
 
             st.session_state["ai_active_conversation_id"] = None
-
-            st.session_state.pop(
-                "ai_conversation_selector",
-                None
-            )
 
             st.session_state.pop(
                 "confirm_conversation_deletion",
@@ -1349,7 +1342,10 @@ elif page == "AI Data Analyst":
                         or f"Conversation {conversation_id}"
                     )
                 ),
-                key="ai_conversation_selector"
+                key=(
+                    f"ai_conversation_selector_{selected_dataset_id}_"
+                    f"{active_conversation_id if active_conversation_id is not None else 'new'}"
+                )
             )
 
             if selected_conversation_id != active_conversation_id:
@@ -1470,11 +1466,6 @@ elif page == "AI Data Analyst":
                         )
 
                         st.session_state["ai_active_conversation_id"] = None
-
-                        st.session_state.pop(
-                            "ai_conversation_selector",
-                            None
-                        )
 
                         st.session_state.pop(
                             "confirm_conversation_deletion",
@@ -1624,15 +1615,6 @@ elif page == "AI Data Analyst":
 
                     st.session_state["ai_active_conversation_id"] = (
                         returned_conversation_id
-                    )
-
-                    # IMPORTANT:
-                    # Remove the old selectbox state.
-                    # The next rerun will initialize it using
-                    # the newly active conversation ID.
-                    st.session_state.pop(
-                        "ai_conversation_selector",
-                        None
                     )
 
                 answer = response.get("answer")
