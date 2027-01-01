@@ -550,10 +550,9 @@ def build_sql_prompt(schema, user_question, conversation_history=None):
     # 4. Prepare compact schema information
     schema_information = prepare_schema_information(schema)
 
-    # 5. Convert schema into JSON
+    # 5. Convert schema into readable JSON
     schema_json = json.dumps(
         schema_information,
-        indent=2,
         ensure_ascii=False,
         default=str
     )

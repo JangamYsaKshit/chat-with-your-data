@@ -34,6 +34,10 @@ from backend.chatbot.conversation_manager import (
 logger = logging.getLogger(__name__)
 
 
+# ============================================================
+# 1. DATASET SCHEMA HELPERS
+# ============================================================
+
 def _get_allowed_column_names(schema):
     """
     Extract trusted column names from the retrieved dataset schema.
@@ -94,6 +98,10 @@ def _get_visualization_metadata(visualization):
     }
 
 
+# ============================================================
+# 2. CONVERSATION PERSISTENCE
+# ============================================================
+
 def _save_assistant_message(
     conversation_id,
     user_id,
@@ -124,6 +132,10 @@ def _save_assistant_message(
         logger.exception("Could not save assistant message.")
 
 
+# ============================================================
+# 3. RESPONSE HELPERS
+# ============================================================
+
 def _failure_response(message, conversation_id, sql=None):
     return {
         "success": False,
@@ -136,6 +148,31 @@ def _failure_response(message, conversation_id, sql=None):
         "conversation_id": conversation_id
     }
 
+
+def _success_response(
+    message,
+    conversation_id,
+    answer,
+    sql=None,
+    sql_explanation=None,
+    results=None,
+    visualization=None
+):
+    return {
+        "success": True,
+        "message": message,
+        "sql": sql,
+        "sql_explanation": sql_explanation,
+        "results": results,
+        "answer": answer,
+        "visualization": visualization,
+        "conversation_id": conversation_id
+    }
+
+
+# ============================================================
+# 4. MYSQL ERROR HELPERS
+# ============================================================
 
 def _get_mysql_error_number(error):
     """
@@ -158,7 +195,6 @@ def _get_mysql_error_number(error):
 
         visited.add(id(current_error))
 
-        # Check the original database driver exception.
         original_error = getattr(current_error, "orig", None)
 
         if original_error is not None:
@@ -179,8 +215,6 @@ def _get_mysql_error_number(error):
 
             pending_errors.append(original_error)
 
-        # Check whether the current exception itself
-        # contains a MySQL error number.
         error_number = getattr(current_error, "errno", None)
 
         if isinstance(error_number, int):
@@ -195,7 +229,6 @@ def _get_mysql_error_number(error):
         ):
             return current_args[0]
 
-        # Follow Python exception chaining.
         pending_errors.append(
             getattr(current_error, "__cause__", None)
         )
@@ -217,6 +250,10 @@ def _is_group_by_error(error):
 
     return _get_mysql_error_number(error) == 1055
 
+
+# ============================================================
+# 5. CONVERSATIONAL MESSAGE HANDLING
+# ============================================================
 
 def _is_conversational_message(user_question):
     """
@@ -279,6 +316,7 @@ def _handle_conversational_message(
     """
 
     try:
+
         answer = generate_conversational_response(user_question)
 
         if not isinstance(answer, str) or not answer.strip():
@@ -295,18 +333,14 @@ def _handle_conversational_message(
             content=answer
         )
 
-        return {
-            "success": True,
-            "message": "Conversational response generated successfully.",
-            "sql": None,
-            "sql_explanation": None,
-            "results": None,
-            "answer": answer,
-            "visualization": None,
-            "conversation_id": conversation_id
-        }
+        return _success_response(
+            message="Conversational response generated successfully.",
+            conversation_id=conversation_id,
+            answer=answer
+        )
 
     except Exception:
+
         logger.exception(
             "Conversational response generation failed."
         )
@@ -326,14 +360,303 @@ def _handle_conversational_message(
         return _failure_response(message, conversation_id)
 
 
+# ============================================================
+# 6. DATASET METADATA QUESTION HANDLING
+# ============================================================
+
+def _normalize_metadata_question(user_question):
+    """
+    Normalize a metadata question for deterministic matching.
+    """
+
+    question = user_question.lower().strip()
+
+    question = re.sub(r"\s+", " ", question)
+
+    return question
+
+
+def _get_metadata_question_type(user_question):
+    """
+    Identify supported dataset metadata questions.
+
+    These questions can be answered directly from the retrieved
+    schema and do not require SQL generation or an LLM request.
+
+    Returns:
+        str or None
+    """
+
+    question = _normalize_metadata_question(user_question)
+
+    # --------------------------------------------------------
+    # Dataset name
+    # --------------------------------------------------------
+
+    dataset_name_patterns = [
+        r"^(what is|what's|tell me) (the )?(name of )?(my |this |the )?dataset[?!. ]*$",
+
+        r"^(show|display) (me )?(the )?(name of )?(my |this |the )?dataset[?!. ]*$",
+
+        r"^what dataset am i using[?!. ]*$",
+
+        r"^which dataset am i using[?!. ]*$"
+    ]
+
+    if any(
+        re.fullmatch(pattern, question)
+        for pattern in dataset_name_patterns
+    ):
+        return "dataset_name"
+
+    # --------------------------------------------------------
+    # Combined row and column count
+    # --------------------------------------------------------
+
+    combined_count_patterns = [
+        r"^how many rows and columns (are there|does (my |this |the )?dataset have|are available|does it have)[?!. ]*$",
+
+        r"^(show|tell me) (the )?(total )?(number|count) of rows and columns[?!. ]*$",
+
+        r"^what is the (total )?(number|count) of rows and columns[?!. ]*$",
+
+        r"^give me (the )?(total )?(number|count) of rows and columns[?!. ]*$"
+    ]
+
+    if any(
+        re.fullmatch(pattern, question)
+        for pattern in combined_count_patterns
+    ):
+        return "row_column_count"
+
+    # --------------------------------------------------------
+    # Row count
+    # --------------------------------------------------------
+
+    row_count_patterns = [
+        r"^how many rows (are there|does (my |this |the )?dataset have|are available|does it have)[?!. ]*$",
+
+        r"^how many records (are there|does (my |this |the )?dataset have|are available|does it have)[?!. ]*$",
+
+        r"^(show|tell me) (the )?(total )?(number|count) of rows[?!. ]*$",
+
+        r"^what is the (total )?(number|count) of rows[?!. ]*$",
+
+        r"^how many rows are in (my |this |the )?dataset[?!. ]*$",
+
+        r"^how many records are in (my |this |the )?dataset[?!. ]*$"
+    ]
+
+    if any(
+        re.fullmatch(pattern, question)
+        for pattern in row_count_patterns
+    ):
+        return "row_count"
+
+    # --------------------------------------------------------
+    # Column count
+    # --------------------------------------------------------
+
+    column_count_patterns = [
+        r"^how many columns (are there|does (my |this |the )?dataset have|are available|does it have)[?!. ]*$",
+
+        r"^(show|tell me) (the )?(total )?(number|count) of columns[?!. ]*$",
+
+        r"^what is the (total )?(number|count) of columns[?!. ]*$",
+
+        r"^how many columns are in (my |this |the )?dataset[?!. ]*$"
+    ]
+
+    if any(
+        re.fullmatch(pattern, question)
+        for pattern in column_count_patterns
+    ):
+        return "column_count"
+
+    # --------------------------------------------------------
+    # Available column names
+    # --------------------------------------------------------
+
+    column_list_patterns = [
+        r"^(which|what) columns are available( in (my |this |the )?dataset)?[?!. ]*$",
+
+        r"^(which|what) columns (does|do) (my |this |the )?dataset (have|contain)[?!. ]*$",
+
+        r"^(list|show|display) (me )?(all )?(the )?(available )?columns( in (my |this |the )?dataset)?[?!. ]*$",
+
+        r"^(give me|tell me) (all )?(the )?(available )?columns( in (my |this |the )?dataset)?[?!. ]*$",
+
+        r"^what are the columns (in|of) (my |this |the )?dataset[?!. ]*$",
+
+        r"^which columns do i have[?!. ]*$"
+    ]
+
+    if any(
+        re.fullmatch(pattern, question)
+        for pattern in column_list_patterns
+    ):
+        return "column_list"
+
+    return None
+
+
+def _get_metadata_answer(schema, metadata_type):
+    """
+    Build a deterministic answer using trusted dataset schema metadata.
+
+    No LLM request or SQL execution is required.
+    """
+
+    if not isinstance(schema, dict):
+        raise ValueError("Dataset schema is unavailable.")
+
+    dataset_name = schema.get("dataset_name")
+    total_rows = schema.get("total_rows")
+    total_columns = schema.get("total_columns")
+    columns = schema.get("columns")
+
+    if metadata_type == "dataset_name":
+
+        if not isinstance(dataset_name, str) or not dataset_name.strip():
+            raise ValueError("Dataset name is unavailable.")
+
+        return (
+            f"The name of your dataset is **{dataset_name}**."
+        )
+
+    if metadata_type == "row_count":
+
+        if (
+            isinstance(total_rows, bool)
+            or not isinstance(total_rows, int)
+            or total_rows < 0
+        ):
+            raise ValueError("Dataset row count is unavailable.")
+
+        return (
+            f"Your dataset contains **{total_rows:,} rows**."
+        )
+
+    if metadata_type == "column_count":
+
+        if (
+            isinstance(total_columns, bool)
+            or not isinstance(total_columns, int)
+            or total_columns < 0
+        ):
+            raise ValueError("Dataset column count is unavailable.")
+
+        return (
+            f"Your dataset contains **{total_columns:,} columns**."
+        )
+
+    if metadata_type == "row_column_count":
+
+        if (
+            isinstance(total_rows, bool)
+            or not isinstance(total_rows, int)
+            or total_rows < 0
+        ):
+            raise ValueError("Dataset row count is unavailable.")
+
+        if (
+            isinstance(total_columns, bool)
+            or not isinstance(total_columns, int)
+            or total_columns < 0
+        ):
+            raise ValueError("Dataset column count is unavailable.")
+
+        return (
+            f"Your dataset contains **{total_rows:,} rows** "
+            f"and **{total_columns:,} columns**."
+        )
+
+    if metadata_type == "column_list":
+
+        allowed_columns = _get_allowed_column_names(schema)
+
+        column_lines = "\n".join(
+            f"{index}. `{column_name}`"
+            for index, column_name in enumerate(
+                allowed_columns,
+                start=1
+            )
+        )
+
+        return (
+            f"Your dataset contains **{len(allowed_columns)} columns**:\n\n"
+            f"{column_lines}"
+        )
+
+    raise ValueError("Unsupported dataset metadata question.")
+
+
+def _handle_metadata_question(
+    conversation_id,
+    user_id,
+    dataset_id,
+    user_question,
+    schema
+):
+    """
+    Handle supported dataset metadata questions directly.
+
+    This avoids unnecessary SQL generation and Groq API requests.
+    """
+
+    metadata_type = _get_metadata_question_type(user_question)
+
+    if metadata_type is None:
+        return None
+
+    try:
+
+        answer = _get_metadata_answer(
+            schema=schema,
+            metadata_type=metadata_type
+        )
+
+        _save_assistant_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            dataset_id=dataset_id,
+            content=answer
+        )
+
+        return _success_response(
+            message="Dataset metadata retrieved successfully.",
+            conversation_id=conversation_id,
+            answer=answer
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Dataset metadata response generation failed."
+        )
+
+        message = (
+            "I couldn't retrieve the requested dataset information. "
+            "Please try again."
+        )
+
+        _save_assistant_message(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            dataset_id=dataset_id,
+            content=message
+        )
+
+        return _failure_response(message, conversation_id)
+
+
+# ============================================================
+# 7. PREVIOUS QUERY VISUALIZATION
+# ============================================================
+
 def _is_visualization_request(user_question):
     """
     Identify requests that explicitly ask to visualize previous results.
-
-    New chart questions generate a new SQL query.
-
-    Only requests referring to previous or last query results
-    reuse previously generated SQL.
     """
 
     question = " ".join(
@@ -534,7 +857,6 @@ def _handle_visualization_request(
         "Here is the chart based on your previous query results."
     )
 
-    # Save the chart response, query results, and chart metadata.
     _save_assistant_message(
         conversation_id,
         user_id,
@@ -547,17 +869,19 @@ def _handle_visualization_request(
         )
     )
 
-    return {
-        "success": True,
-        "message": "Chart created successfully.",
-        "sql": validated_query["sql"],
-        "sql_explanation": None,
-        "results": formatted_result,
-        "answer": answer,
-        "visualization": visualization,
-        "conversation_id": conversation_id
-    }
+    return _success_response(
+        message="Chart created successfully.",
+        conversation_id=conversation_id,
+        answer=answer,
+        sql=validated_query["sql"],
+        results=formatted_result,
+        visualization=visualization
+    )
 
+
+# ============================================================
+# 8. SQL VALIDATION AND EXECUTION
+# ============================================================
 
 def _execute_generated_sql(
     schema,
@@ -572,8 +896,6 @@ def _execute_generated_sql(
 
     If the database returns MySQL Error 1055, request one
     corrected SQL query, validate it, and retry execution once.
-
-    No additional retry is performed if the corrected query fails.
     """
 
     sql_query = sql_result.get("sql")
@@ -640,7 +962,6 @@ def _execute_generated_sql(
     )
 
     # 6. Retry execution exactly once.
-    # If this fails, the error is propagated. No second correction.
     corrected_query_result = execute_query(
         validated_query=corrected_validated_query,
         dataset_id=dataset_id,
@@ -658,6 +979,10 @@ def _execute_generated_sql(
     )
 
 
+# ============================================================
+# 9. MAIN DATA ANALYST FUNCTION
+# ============================================================
+
 def analyze_dataset_question(
     dataset_id,
     user_id,
@@ -669,6 +994,7 @@ def analyze_dataset_question(
 
     Handles:
     - Basic conversational interactions
+    - Direct dataset metadata questions
     - SQL generation
     - SQL validation
     - SQL execution
@@ -679,16 +1005,25 @@ def analyze_dataset_question(
     - Conversation persistence
     """
 
-    # 1. Validate user question.
+    # --------------------------------------------------------
+    # 1. Validate user question
+    # --------------------------------------------------------
+
     if not isinstance(user_question, str) or not user_question.strip():
         raise ValueError("User question cannot be empty.")
 
     user_question = user_question.strip()
 
-    # 2. Retrieve dataset schema and verify ownership.
+    # --------------------------------------------------------
+    # 2. Retrieve dataset schema and verify ownership
+    # --------------------------------------------------------
+
     schema = get_dataset_schema(dataset_id, user_id)
 
-    # 3. Create conversation if necessary.
+    # --------------------------------------------------------
+    # 3. Create conversation if necessary
+    # --------------------------------------------------------
+
     if conversation_id is None:
 
         conversation_id = create_conversation(
@@ -699,14 +1034,20 @@ def analyze_dataset_question(
             )
         )
 
-    # 4. Retrieve conversation history before saving new question.
+    # --------------------------------------------------------
+    # 4. Retrieve conversation history before saving new question
+    # --------------------------------------------------------
+
     history = get_conversation_history(
         conversation_id=conversation_id,
         user_id=user_id,
         dataset_id=dataset_id
     )
 
-    # 5. Save user question.
+    # --------------------------------------------------------
+    # 5. Save user question
+    # --------------------------------------------------------
+
     add_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -715,7 +1056,10 @@ def analyze_dataset_question(
         content=user_question
     )
 
-    # 6. Handle basic conversational messages without SQL.
+    # --------------------------------------------------------
+    # 6. Handle basic conversational messages
+    # --------------------------------------------------------
+
     if _is_conversational_message(user_question):
 
         return _handle_conversational_message(
@@ -725,8 +1069,29 @@ def analyze_dataset_question(
             user_question=user_question
         )
 
-    # 7. Reuse previous SQL only when the user explicitly refers
-    #    to previous or last query results.
+    # --------------------------------------------------------
+    # 7. Handle dataset metadata questions directly
+    #
+    # No SQL generation.
+    # No Groq API request.
+    # No database query.
+    # --------------------------------------------------------
+
+    metadata_response = _handle_metadata_question(
+        conversation_id=conversation_id,
+        user_id=user_id,
+        dataset_id=dataset_id,
+        user_question=user_question,
+        schema=schema
+    )
+
+    if metadata_response is not None:
+        return metadata_response
+
+    # --------------------------------------------------------
+    # 8. Handle visualization requests for previous results
+    # --------------------------------------------------------
+
     if _is_visualization_request(user_question):
 
         return _handle_visualization_request(
@@ -738,7 +1103,10 @@ def analyze_dataset_question(
             schema=schema
         )
 
-    # 8. Generate SQL for normal data questions and new chart questions.
+    # --------------------------------------------------------
+    # 9. Generate SQL for normal data questions and new charts
+    # --------------------------------------------------------
+
     try:
 
         sql_result = generate_sql(
@@ -748,7 +1116,9 @@ def analyze_dataset_question(
         )
 
         if not isinstance(sql_result, dict):
-            raise ValueError("The SQL generator returned an invalid response.")
+            raise ValueError(
+                "The SQL generator returned an invalid response."
+            )
 
         sql_query = sql_result.get("sql")
         sql_explanation = sql_result.get("explanation")
@@ -790,7 +1160,10 @@ def analyze_dataset_question(
 
         return _failure_response(message, conversation_id)
 
-    # 9. Handle questions for which SQL could not be generated.
+    # --------------------------------------------------------
+    # 10. Handle questions for which SQL could not be generated
+    # --------------------------------------------------------
+
     if not sql_query:
 
         failure_message = (
@@ -810,9 +1183,10 @@ def analyze_dataset_question(
             conversation_id
         )
 
-    # 10. Validate and execute SQL.
-    #     If MySQL Error 1055 occurs, the helper attempts
-    #     one controlled correction and one retry.
+    # --------------------------------------------------------
+    # 11. Validate and execute SQL
+    # --------------------------------------------------------
+
     try:
 
         (
@@ -876,7 +1250,10 @@ def analyze_dataset_question(
             sql_query
         )
 
-    # 11. Format query results.
+    # --------------------------------------------------------
+    # 12. Format query results
+    # --------------------------------------------------------
+
     try:
 
         formatted_result = format_query_results(
@@ -910,7 +1287,10 @@ def analyze_dataset_question(
             validated_query["sql"]
         )
 
-    # 12. Prepare visualization for the newly generated query.
+    # --------------------------------------------------------
+    # 13. Prepare visualization
+    # --------------------------------------------------------
+
     visualization = None
 
     try:
@@ -926,12 +1306,14 @@ def analyze_dataset_question(
             "Visualization preparation failed."
         )
 
-    # Extract chart metadata for conversation persistence.
     visualization_metadata = _get_visualization_metadata(
         visualization
     )
 
-    # 13. Generate natural-language answer.
+    # --------------------------------------------------------
+    # 14. Generate natural-language answer
+    # --------------------------------------------------------
+
     try:
 
         ai_answer = generate_response(
@@ -979,8 +1361,10 @@ def analyze_dataset_question(
             "conversation_id": conversation_id
         }
 
-    # 14. Save assistant response, final successful SQL,
-    #     query results, and visualization metadata.
+    # --------------------------------------------------------
+    # 15. Save assistant response and query information
+    # --------------------------------------------------------
+
     _save_assistant_message(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -991,14 +1375,16 @@ def analyze_dataset_question(
         visualization_metadata=visualization_metadata
     )
 
-    # 15. Return complete response.
-    return {
-        "success": True,
-        "message": "Analysis completed successfully.",
-        "sql": validated_query["sql"],
-        "sql_explanation": sql_explanation,
-        "results": formatted_result,
-        "answer": ai_answer,
-        "visualization": visualization,
-        "conversation_id": conversation_id
-    }
+    # --------------------------------------------------------
+    # 16. Return complete response
+    # --------------------------------------------------------
+
+    return _success_response(
+        message="Analysis completed successfully.",
+        conversation_id=conversation_id,
+        answer=ai_answer,
+        sql=validated_query["sql"],
+        sql_explanation=sql_explanation,
+        results=formatted_result,
+        visualization=visualization
+    )
