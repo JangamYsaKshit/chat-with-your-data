@@ -630,7 +630,7 @@ def test_reject_invalid_conversation_history_type(history):
         validate_conversation_history(history)
 
 
-def test_reject_too_many_history_messages():
+def test_trims_too_many_history_messages():
     history = [
         {
             "role": "user",
@@ -639,8 +639,16 @@ def test_reject_too_many_history_messages():
         for index in range(MAX_HISTORY_MESSAGES + 1)
     ]
 
-    with pytest.raises(ValueError):
-        validate_conversation_history(history)
+    result = validate_conversation_history(history)
+
+    # Only the latest 12 messages should be retained.
+    assert len(result) == MAX_HISTORY_MESSAGES
+
+    # The oldest message should be removed.
+    assert result[0]["content"] == "Question 1"
+
+    # The newest message should remain.
+    assert result[-1]["content"] == "Question 12"
 
 
 def test_accept_maximum_history_messages():

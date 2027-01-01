@@ -192,7 +192,11 @@ def validate_schema(schema):
 
 
 def validate_conversation_history(conversation_history):
-    """Validate and limit previous conversation messages."""
+    """Validate and retain only the latest conversation messages.
+
+    Older messages remain stored in the database. This function only
+    limits the history included in the LLM prompt.
+    """
 
     if conversation_history is None:
         return []
@@ -200,15 +204,13 @@ def validate_conversation_history(conversation_history):
     if not isinstance(conversation_history, list):
         raise ValueError("Conversation history must be a list.")
 
-    if len(conversation_history) > MAX_HISTORY_MESSAGES:
-        raise ValueError(
-            f"Conversation history cannot exceed "
-            f"{MAX_HISTORY_MESSAGES} messages."
-        )
+    # Keep the latest messages for the LLM context without deleting
+    # any messages from persistent conversation storage.
+    recent_history = conversation_history[-MAX_HISTORY_MESSAGES:]
 
     validated_history = []
 
-    for message in conversation_history:
+    for message in recent_history:
 
         if not isinstance(message, dict):
             raise ValueError("Invalid conversation message.")
