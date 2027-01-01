@@ -1,13 +1,19 @@
 
-from backend.db_connection import test_connection
+from backend.db_connection import test_connection as check_mysql_connection
 
-try:
-    result = test_connection()
 
-    print("MySQL connection successful!")
-    print("Database:", result[0])
-    print("MySQL Version:", result[1])
+def main():
+    try:
+        result = check_mysql_connection()
 
-except Exception as error:
-    print("MySQL connection failed.")
-    print(error)
+        print("MySQL connection successful!")
+        print("Database:", result[0])
+        print("MySQL Version:", result[1])
+
+    except Exception as error:
+        print("MySQL connection failed.")
+        print(error)
+
+
+if __name__ == "__main__":
+    main()
