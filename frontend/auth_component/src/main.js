@@ -1,7 +1,12 @@
+
 import { Streamlit } from "streamlit-component-lib";
 
-// FastAPI authentication service
-const API_BASE_URL = "http://localhost:8000";
+// FastAPI authentication service URL.
+// Set VITE_API_BASE_URL before building the component for deployment.
+// Local development falls back to localhost.
+const API_BASE_URL = (
+    import.meta.env.VITE_API_BASE_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
 
 // Component container
 const container = document.getElementById("auth-component");
@@ -45,10 +50,15 @@ async function apiRequest(endpoint, method = "GET", body = null) {
     let response;
 
     try {
-        response = await fetch(`${API_BASE_URL}${endpoint}`, options);
+        response = await fetch(
+            `${API_BASE_URL}${endpoint}`,
+            options
+        );
     } catch (error) {
+        console.error("Authentication API connection error:", error);
+
         throw new Error(
-            "Cannot connect to the authentication server. Make sure FastAPI is running."
+            "Cannot connect to the authentication server. Please try again later."
         );
     }
 
