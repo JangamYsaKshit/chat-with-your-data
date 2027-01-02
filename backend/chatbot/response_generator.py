@@ -1,5 +1,7 @@
 
 import logging
+import re
+
 
 from backend.chatbot.llm_client import client
 
@@ -74,7 +76,160 @@ def _extract_ai_response(completion):
 
 
 # ============================================================
-# 3. DATA ANALYSIS RESPONSE
+# 3. INSTANT CONVERSATIONAL RESPONSES
+# ============================================================
+
+def _normalize_conversational_message(message):
+    """
+    Normalize simple conversational messages for matching.
+
+    Converts messages to lowercase and removes surrounding
+    whitespace and common punctuation.
+    """
+
+    message = message.strip().lower()
+
+    message = re.sub(
+        r"[.!?,;:]+$",
+        "",
+        message
+    )
+
+    message = re.sub(
+        r"\s+",
+        " ",
+        message
+    )
+
+    return message
+
+
+def _get_instant_conversational_response(user_question):
+    """
+    Return predefined responses for simple conversational messages.
+
+    These messages do not require an external LLM request.
+
+    Returns:
+        str: Instant response when a predefined match exists.
+        None: When the message should be handled by Groq.
+    """
+
+    normalized_message = _normalize_conversational_message(
+        user_question
+    )
+
+    instant_responses = {
+
+        # ----------------------------------------------------
+        # GREETINGS
+        # ----------------------------------------------------
+
+        "hi": (
+            "Hi! How can I help you analyse your data today?"
+        ),
+
+        "hello": (
+            "Hello! What would you like to explore in your dataset?"
+        ),
+
+        "hey": (
+            "Hey! How can I help you today?"
+        ),
+
+        "hi there": (
+            "Hi there! What would you like to analyse today?"
+        ),
+
+        "hello there": (
+            "Hello! How can I help you with your data?"
+        ),
+
+        "good morning": (
+            "Good morning! What would you like to explore in your data?"
+        ),
+
+        "good afternoon": (
+            "Good afternoon! How can I help you today?"
+        ),
+
+        "good evening": (
+            "Good evening! What would you like to analyse today?"
+        ),
+
+        # ----------------------------------------------------
+        # SMALL TALK
+        # ----------------------------------------------------
+
+        "how are you": (
+            "I'm doing well, thanks for asking! "
+            "I'm ready to help you explore your data."
+        ),
+
+        "how are you doing": (
+            "I'm doing well! Ready to help with your data analysis."
+        ),
+
+        "whats up": (
+            "I'm here and ready to help you analyse your dataset!"
+        ),
+
+        "what's up": (
+            "I'm here and ready to help you analyse your dataset!"
+        ),
+
+        # ----------------------------------------------------
+        # GRATITUDE
+        # ----------------------------------------------------
+
+        "thanks": (
+            "You're welcome! Let me know if you need anything else."
+        ),
+
+        "thank you": (
+            "You're welcome! Happy to help."
+        ),
+
+        "thanks a lot": (
+            "You're very welcome!"
+        ),
+
+        "thank you so much": (
+            "You're welcome! Feel free to ask whenever you need help."
+        ),
+
+        # ----------------------------------------------------
+        # GOODBYES
+        # ----------------------------------------------------
+
+        "bye": (
+            "Goodbye! Feel free to come back whenever you need help "
+            "with your data."
+        ),
+
+        "goodbye": (
+            "Goodbye! Happy analysing!"
+        ),
+
+        "see you": (
+            "See you next time! Have a great day."
+        ),
+
+        "see you later": (
+            "See you later! I'm here whenever you need help."
+        ),
+
+        "good night": (
+            "Good night! Have a great rest."
+        ),
+
+    }
+
+    return instant_responses.get(normalized_message)
+
+
+# ============================================================
+# 4. DATA ANALYSIS RESPONSE
 # ============================================================
 
 def generate_response(user_question, sql_explanation, formatted_results):
@@ -194,17 +349,17 @@ def generate_response(user_question, sql_explanation, formatted_results):
 
 
 # ============================================================
-# 4. CONVERSATIONAL RESPONSE
+# 5. CONVERSATIONAL RESPONSE
 # ============================================================
 
 def generate_conversational_response(user_question):
     """
-    Generate friendly responses to basic conversational messages.
+    Generate friendly responses to conversational messages.
 
-    Handles greetings, small talk, gratitude, goodbyes,
-    identity questions, and platform usage help.
+    Simple greetings, gratitude, small talk, and goodbyes
+    receive instant predefined responses without calling Groq.
 
-    Does not generate SQL or analyse dataset results.
+    More meaningful conversational messages continue to use Groq.
     """
 
     user_question = _validate_text(
@@ -212,6 +367,26 @@ def generate_conversational_response(user_question):
         "User question",
         MAX_QUESTION_LENGTH
     )
+
+    # --------------------------------------------------------
+    # FIRST: CHECK FOR INSTANT RESPONSES
+    # --------------------------------------------------------
+
+    instant_response = _get_instant_conversational_response(
+        user_question
+    )
+
+    if instant_response is not None:
+
+        logger.info(
+            "Instant conversational response returned without LLM."
+        )
+
+        return instant_response
+
+    # --------------------------------------------------------
+    # SECOND: USE GROQ FOR OTHER CONVERSATIONAL MESSAGES
+    # --------------------------------------------------------
 
     system_prompt = """
     You are the conversational assistant inside Chat With Your Data,
