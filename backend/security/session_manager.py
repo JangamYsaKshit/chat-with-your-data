@@ -1,4 +1,3 @@
-
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -11,7 +10,6 @@ from backend.db_connection import engine
 from backend.security.authentication import authenticate_user
 
 
-# Persistent session configuration
 SESSION_COOKIE_NAME = "chat_with_your_data_session"
 SESSION_DURATION_DAYS = 7
 
@@ -27,16 +25,7 @@ def _hash_token(token):
 
 
 def create_persistent_session(user_id):
-    """
-    Create a persistent session for an authenticated user.
-
-    Returns:
-        (True, raw_token) if successful.
-        (False, error_message) if unsuccessful.
-
-    Only the token hash is stored in MySQL.
-    """
-
+    """Create a persistent session. Only its token hash is stored."""
     if (
         not isinstance(user_id, int)
         or isinstance(user_id, bool)
@@ -44,14 +33,11 @@ def create_persistent_session(user_id):
     ):
         return False, "Invalid user account."
 
-    # Generate a cryptographically secure random token.
     raw_token = secrets.token_urlsafe(32)
     token_hash = _hash_token(raw_token)
 
     created_at = _current_utc_time()
-    expires_at = created_at + timedelta(
-        days=SESSION_DURATION_DAYS
-    )
+    expires_at = created_at + timedelta(days=SESSION_DURATION_DAYS)
 
     try:
         with engine.begin() as connection:
@@ -75,7 +61,7 @@ def create_persistent_session(user_id):
                     "token_hash": token_hash,
                     "expires_at": expires_at,
                     "last_used_at": created_at,
-                }
+                },
             )
 
         return True, raw_token
@@ -85,14 +71,7 @@ def create_persistent_session(user_id):
 
 
 def validate_persistent_session(raw_token):
-    """
-    Validate a browser session token against MySQL.
-
-    Returns:
-        User details if the session is valid.
-        None if the session is invalid, expired or revoked.
-    """
-
+    """Validate a browser session token and return safe user details."""
     if not isinstance(raw_token, str) or not raw_token:
         return None
 
@@ -118,7 +97,7 @@ def validate_persistent_session(raw_token):
                 {
                     "token_hash": token_hash,
                     "current_time": current_time,
-                }
+                },
             )
 
             user = result.mappings().first()
@@ -126,7 +105,6 @@ def validate_persistent_session(raw_token):
             if user is None:
                 return None
 
-            # Update the last activity timestamp.
             connection.execute(
                 text("""
                     UPDATE user_sessions
@@ -136,7 +114,7 @@ def validate_persistent_session(raw_token):
                 {
                     "last_used_at": current_time,
                     "token_hash": token_hash,
-                }
+                },
             )
 
             return dict(user)
@@ -147,7 +125,6 @@ def validate_persistent_session(raw_token):
 
 def revoke_persistent_session(raw_token):
     """Revoke a persistent session using its raw token."""
-
     if not isinstance(raw_token, str) or not raw_token:
         return False
 
@@ -165,7 +142,7 @@ def revoke_persistent_session(raw_token):
                 {
                     "revoked_at": _current_utc_time(),
                     "token_hash": token_hash,
-                }
+                },
             )
 
         return True
@@ -175,8 +152,12 @@ def revoke_persistent_session(raw_token):
 
 
 def get_browser_session_token():
-    """Read the persistent session cookie sent to Streamlit."""
+    """
+    Read a cookie visible to the Streamlit server, if available.
 
+    The deployed cross-domain authentication flow does not depend on
+    this function. The browser component checks the cookie with FastAPI.
+    """
     try:
         return st.context.cookies.get(SESSION_COOKIE_NAME)
     except Exception:
@@ -185,40 +166,21 @@ def get_browser_session_token():
 
 def initialize_session():
     """
-    Initialize authentication state.
+    Initialize Streamlit's local authentication state.
 
-    Restore the user from a valid persistent browser session
-    when one is available.
+    Do not validate the Render cookie here. The Streamlit server and
+    Render API are on different domains, so the browser-side component
+    must perform the session check with the API.
     """
-
     if st.session_state.pop("clear_user_session_on_next_run", False):
         clear_user_session_data(clear_auth_forms=True)
 
-    if "authenticated" not in st.session_state:
-        st.session_state["authenticated"] = False
-
-    if "current_user" not in st.session_state:
-        st.session_state["current_user"] = None
-
-    # Check for a persistent browser session.
-    raw_token = get_browser_session_token()
-
-    if raw_token:
-        user = validate_persistent_session(raw_token)
-
-        if user:
-            st.session_state["authenticated"] = True
-            st.session_state["current_user"] = user
-
-        else:
-            st.session_state["authenticated"] = False
-            st.session_state["current_user"] = None
-            clear_user_session_data()
+    st.session_state.setdefault("authenticated", False)
+    st.session_state.setdefault("current_user", None)
 
 
 def clear_user_session_data(clear_auth_forms=False):
     """Clear user-specific application and widget state."""
-
     keys_to_clear = [
         "selected_dataset",
         "dataset_preview_limit",
@@ -265,24 +227,25 @@ def clear_user_session_data(clear_auth_forms=False):
 
 
 def login_user(email, password):
-    """Authenticate a user and initialize their application session."""
-
+    """Legacy local login helper."""
     success, result = authenticate_user(email, password)
 
     if success:
         clear_user_session_data(clear_auth_forms=False)
-
         st.session_state["authenticated"] = True
         st.session_state["current_user"] = result
-
         return True, "Login successful."
 
     return False, result
 
 
 def logout_user():
-    """Log out the current user and revoke their persistent session."""
+    """
+    Clear the local Streamlit session.
 
+    The browser-side logout action is responsible for revoking the
+    persistent API session and deleting the HTTP-only cookie.
+    """
     raw_token = get_browser_session_token()
 
     if raw_token:
@@ -290,13 +253,11 @@ def logout_user():
 
     st.session_state["authenticated"] = False
     st.session_state["current_user"] = None
-
     st.session_state["clear_user_session_on_next_run"] = True
 
 
 def is_authenticated():
     """Check whether an authenticated user exists."""
-
     return (
         st.session_state.get("authenticated", False)
         and st.session_state.get("current_user") is not None
@@ -305,7 +266,6 @@ def is_authenticated():
 
 def get_current_user():
     """Return safe authenticated user details."""
-
     if not is_authenticated():
         return None
 

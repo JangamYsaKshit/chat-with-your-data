@@ -1,4 +1,3 @@
-
 import os
 
 import streamlit.components.v1 as components
@@ -51,9 +50,7 @@ def auth_component(
         - check_session
         - logout
 
-    Returns:
-        Authentication result sent by the browser component,
-        or None if no result is available yet.
+    Returns the browser component's result, or None while pending.
     """
 
     supported_actions = {

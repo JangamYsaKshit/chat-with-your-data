@@ -1,4 +1,3 @@
-
 import os
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -23,14 +22,6 @@ COOKIE_SECURE = (
     os.getenv("COOKIE_SECURE", "false").strip().lower() == "true"
 )
 
-# HTTPS deployment:
-# COOKIE_SECURE=true
-# COOKIE_SAMESITE=none
-#
-# Local development:
-# COOKIE_SECURE=false
-# COOKIE_SAMESITE=lax
-
 COOKIE_SAMESITE = os.getenv(
     "COOKIE_SAMESITE",
     "none" if COOKIE_SECURE else "lax",
@@ -47,17 +38,12 @@ if COOKIE_SAMESITE == "none" and not COOKIE_SECURE:
     )
 
 
-# Local development origins
 FRONTEND_ORIGINS = [
     "http://localhost:8501",
     "http://127.0.0.1:8501",
     "http://localhost:8502",
     "http://127.0.0.1:8502",
 ]
-
-# Add deployed Streamlit frontend URL through environment variable.
-# Example:
-# FRONTEND_URL=https://your-frontend.up.railway.app
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "").strip()
 
@@ -68,7 +54,6 @@ if FRONTEND_URL:
         if origin.strip()
     )
 
-# Remove duplicate origins
 FRONTEND_ORIGINS = list(set(FRONTEND_ORIGINS))
 
 
@@ -84,7 +69,7 @@ app = FastAPI(
 
 
 # --------------------------------------------------
-# CORS CONFIGURATION
+# CORS
 # --------------------------------------------------
 
 app.add_middleware(
@@ -111,7 +96,6 @@ class LoginRequest(BaseModel):
 
 def set_session_cookie(response: Response, token: str):
     """Set a persistent HTTP-only authentication cookie."""
-
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -125,7 +109,6 @@ def set_session_cookie(response: Response, token: str):
 
 def clear_session_cookie(response: Response):
     """Delete the persistent authentication cookie."""
-
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path="/",
@@ -136,7 +119,7 @@ def clear_session_cookie(response: Response):
 
 
 # --------------------------------------------------
-# LOGIN ENDPOINT
+# LOGIN
 # --------------------------------------------------
 
 @app.post("/auth/login")
@@ -145,7 +128,6 @@ def login(
     response: Response,
 ):
     """Authenticate a user and create a persistent session."""
-
     success, result = authenticate_user(
         login_data.email,
         login_data.password,
@@ -169,8 +151,6 @@ def login(
             detail="Unable to create your login session.",
         )
 
-    # The raw token is sent only through the HTTP-only cookie.
-    # MySQL stores only the token hash.
     set_session_cookie(response, session_result)
 
     return {
@@ -184,7 +164,7 @@ def login(
 
 
 # --------------------------------------------------
-# SESSION VALIDATION ENDPOINT
+# SESSION VALIDATION
 # --------------------------------------------------
 
 @app.get("/auth/session")
@@ -192,25 +172,30 @@ def check_session(
     request: Request,
     response: Response,
 ):
-    """Validate the browser's persistent session."""
+    """
+    Check the browser's persistent session.
 
+    A missing or invalid session returns HTTP 200 with
+    authenticated=False. This is a normal signed-out state,
+    not an API failure.
+    """
     token = request.cookies.get(SESSION_COOKIE_NAME)
 
     if not token:
-        raise HTTPException(
-            status_code=401,
-            detail="No active session.",
-        )
+        return {
+            "authenticated": False,
+            "user": None,
+        }
 
     user = validate_persistent_session(token)
 
     if user is None:
         clear_session_cookie(response)
 
-        raise HTTPException(
-            status_code=401,
-            detail="Session is invalid or expired.",
-        )
+        return {
+            "authenticated": False,
+            "user": None,
+        }
 
     return {
         "authenticated": True,
@@ -223,7 +208,7 @@ def check_session(
 
 
 # --------------------------------------------------
-# LOGOUT ENDPOINT
+# LOGOUT
 # --------------------------------------------------
 
 @app.post("/auth/logout")
@@ -232,7 +217,6 @@ def logout(
     response: Response,
 ):
     """Revoke the current session and delete its cookie."""
-
     token = request.cookies.get(SESSION_COOKIE_NAME)
 
     if token:
