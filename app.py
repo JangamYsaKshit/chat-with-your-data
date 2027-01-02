@@ -1683,7 +1683,7 @@ elif page == "AI Data Analyst":
                     )
 
                 # Refresh to update the conversation selector.
-                st.rerun()
+                #st.rerun()
 
         except Exception as error:
 
