@@ -64,7 +64,6 @@ def create_conversation(user_id, dataset_id, conversation_title=None):
     _validate_id(user_id, "user ID")
     _validate_id(dataset_id, "dataset ID")
 
-    # Use the default title only when the argument is None.
     if conversation_title is None:
         title = "New Conversation"
     else:
@@ -86,8 +85,16 @@ def create_conversation(user_id, dataset_id, conversation_title=None):
     """)
 
     insert_query = text("""
-        INSERT INTO conversations (user_id, dataset_id, title)
-        VALUES (:user_id, :dataset_id, :title)
+        INSERT INTO conversations (
+            user_id,
+            dataset_id,
+            conversation_title
+        )
+        VALUES (
+            :user_id,
+            :dataset_id,
+            :title
+        )
     """)
 
     try:
@@ -334,7 +341,6 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
 
                 message = dict(row)
 
-                # Restore query results.
                 stored_results = message.get("query_results")
 
                 if isinstance(stored_results, str):
@@ -347,7 +353,6 @@ def get_conversation_history(conversation_id, user_id, dataset_id):
                         )
                         message["query_results"] = None
 
-                # Restore visualization metadata.
                 stored_visualization = message.get(
                     "visualization_metadata"
                 )
@@ -386,7 +391,7 @@ def get_user_conversations(user_id, dataset_id):
     query = text("""
         SELECT
             c.conversation_id,
-            c.title,
+            c.conversation_title AS title,
             c.created_at,
             c.updated_at
         FROM conversations AS c
@@ -439,7 +444,7 @@ def rename_conversation(conversation_id, user_id, new_title):
         UPDATE conversations AS c
         INNER JOIN datasets AS d
             ON c.dataset_id = d.dataset_id
-        SET c.title = :title,
+        SET c.conversation_title = :title,
             c.updated_at = CURRENT_TIMESTAMP
         WHERE c.conversation_id = :conversation_id
           AND c.user_id = :user_id
